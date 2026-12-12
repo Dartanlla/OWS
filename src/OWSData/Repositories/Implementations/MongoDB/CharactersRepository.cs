@@ -1,5 +1,4 @@
 ﻿using MongoDB.Driver;
-using MongoDB.Bson;
 using Microsoft.Extensions.Options;
 using OWSData.Models;
 using OWSData.Models.StoredProcs;
@@ -21,7 +20,6 @@ namespace OWSData.Repositories.Implementations.MongoDB
 
         public CharactersRepository(IConfiguration config)
         {
-            MongoDefaults.GuidRepresentation = GuidRepresentation.Standard;
             var client = new MongoClient(config.GetConnectionString("WorldBuilderDb"));
             var database = client.GetDatabase("OWSCharacterData");
             characterStats = database.GetCollection<CharacterStats>("CharacterStats");

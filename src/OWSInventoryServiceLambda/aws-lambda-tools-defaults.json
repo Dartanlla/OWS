@@ -1,0 +1,11 @@
+{
+  "configuration": "Release",
+  "framework": "net10.0",
+  "function-name": "OWSInventoryServiceLambda",
+  "function-runtime": "dotnet10",
+  "function-architecture": "x86_64",
+  "function-handler": "OWSInventoryServiceLambda",
+  "function-memory-size": 512,
+  "function-timeout": 15,
+  "package-type": "Zip"
+}

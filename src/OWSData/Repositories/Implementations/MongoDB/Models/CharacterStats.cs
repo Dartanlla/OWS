@@ -13,6 +13,7 @@ namespace OWSData.Repositories.Implementations.MongoDB.Models
         public string Id { get; set; }
 
         [BsonElement("CustomerId")]
+        [BsonGuidRepresentation(GuidRepresentation.Standard)]
         public Guid CustomerId { get; set; }
         [BsonElement("CharacterName")]
         public string CharacterName { get; set; }

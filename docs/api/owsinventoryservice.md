@@ -9,6 +9,8 @@ OWSInventoryService is an opt-in private API for OWS characters on PostgreSQL. R
 
 ## Start the service
 
+For AWS Lambda, see the [Lambda ZIP and deployment guide](../../src/OWSInventoryServiceLambda/Readme.md). The inventory sync worker runs separately.
+
 For an existing PostgreSQL installation, apply [z-inventory.sql](../../src/.docker/postgres/z-inventory.sql) with psql before starting the API or worker. The script connects to the OWS database named openworldserver. The OWS PostgreSQL Docker image applies it during a fresh initialization. Use PostgreSQL and Redis 7 or a compatible Redis deployment that supports the same Stream and Lua commands.
 
 For local Compose, select PostgreSQL and set INVENTORY_REDIS_PASSWORD to a high-entropy value without commas. Set the service credential environment variables in src/.env.inventory. From src, run:

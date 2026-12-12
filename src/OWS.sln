@@ -45,6 +45,8 @@ Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "OWSInstanceManagementLambda
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "OWSInventoryService", "OWSInventoryService\OWSInventoryService.csproj", "{7960A644-7C07-4225-B125-F5DF930DD535}"
 EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "OWSInventoryServiceLambda", "OWSInventoryServiceLambda\OWSInventoryServiceLambda.csproj", "{94332FE5-FAFB-4561-892B-1CD0176B7CB0}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
@@ -255,6 +257,18 @@ Global
 		{7960A644-7C07-4225-B125-F5DF930DD535}.Release|x64.Build.0 = Release|Any CPU
 		{7960A644-7C07-4225-B125-F5DF930DD535}.Release|x86.ActiveCfg = Release|Any CPU
 		{7960A644-7C07-4225-B125-F5DF930DD535}.Release|x86.Build.0 = Release|Any CPU
+		{94332FE5-FAFB-4561-892B-1CD0176B7CB0}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{94332FE5-FAFB-4561-892B-1CD0176B7CB0}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{94332FE5-FAFB-4561-892B-1CD0176B7CB0}.Debug|x64.ActiveCfg = Debug|Any CPU
+		{94332FE5-FAFB-4561-892B-1CD0176B7CB0}.Debug|x64.Build.0 = Debug|Any CPU
+		{94332FE5-FAFB-4561-892B-1CD0176B7CB0}.Debug|x86.ActiveCfg = Debug|Any CPU
+		{94332FE5-FAFB-4561-892B-1CD0176B7CB0}.Debug|x86.Build.0 = Debug|Any CPU
+		{94332FE5-FAFB-4561-892B-1CD0176B7CB0}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{94332FE5-FAFB-4561-892B-1CD0176B7CB0}.Release|Any CPU.Build.0 = Release|Any CPU
+		{94332FE5-FAFB-4561-892B-1CD0176B7CB0}.Release|x64.ActiveCfg = Release|Any CPU
+		{94332FE5-FAFB-4561-892B-1CD0176B7CB0}.Release|x64.Build.0 = Release|Any CPU
+		{94332FE5-FAFB-4561-892B-1CD0176B7CB0}.Release|x86.ActiveCfg = Release|Any CPU
+		{94332FE5-FAFB-4561-892B-1CD0176B7CB0}.Release|x86.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE
