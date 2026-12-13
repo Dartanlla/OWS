@@ -25,7 +25,8 @@ namespace OWSInstanceManagement.Requests.Instance
 
         public async Task<IActionResult> Handle()
         {
-            _instanceLauncherMessaging.PublishShutDownServerMessage(CustomerGUID, WorldServerID, ZoneInstanceID);
+            if (!await _instanceManagementRepository.RetireManagedInstance(CustomerGUID, WorldServerID, ZoneInstanceID))
+                _instanceLauncherMessaging.PublishShutDownServerMessage(CustomerGUID, WorldServerID, ZoneInstanceID);
 
             return new OkObjectResult(new SuccessAndErrorMessage
             {

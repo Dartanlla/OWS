@@ -47,7 +47,7 @@ namespace OWSInstanceLauncher.Services
             }
             catch (Exception ex)
             {
-                //this.logger.LogError(ex, ex.Message);
+                Serilog.Log.Error(ex, "Scheduled launcher job {JobType} failed", typeof(TService).Name);
             }
         }
 
@@ -71,7 +71,7 @@ namespace OWSInstanceLauncher.Services
             }
             catch (Exception ex)
             {
-                //this.logger.LogError(ex, ex.Message);
+                Serilog.Log.Error(ex, "Could not dispose launcher job {JobType}", typeof(TService).Name);
             }
 
             this.timer.Dispose();

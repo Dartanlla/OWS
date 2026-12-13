@@ -17,6 +17,16 @@ namespace OWSInstanceManagement.Controllers
             _repository = repository;
         }
 
+        [HttpPost("ReconcileLauncher")]
+        [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
+        public async Task<IActionResult> ReconcileLauncher([FromBody] OWSShared.RequestPayloads.ReconcileLauncherRequest request)
+        {
+            var (status, payload) = await LauncherCapacityOperation.Execute(
+                System.Guid.TryParse(Request.Headers["X-CustomerGUID"], out var tenant) ? tenant : System.Guid.Empty,
+                request, Request.Headers[ServerCredentials.LauncherHeader], _repository);
+            return StatusCode(status, payload);
+        }
+
         [HttpPost("AddEdgeServer")]
         [HttpPost("GetEdgeServer")]
         [HttpPost("GetEdgeServers")]

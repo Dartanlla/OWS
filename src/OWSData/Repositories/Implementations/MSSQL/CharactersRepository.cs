@@ -36,20 +36,22 @@ namespace OWSData.Repositories.Implementations.MSSQL
             using var transaction = connection.BeginTransaction(IsolationLevel.Serializable);
             var parameters = new DynamicParameters(new
             {
-                CustomerGUID = customerGuid, CharacterID = characterId, UserGUID = owner, MapInstanceID = mapInstanceId
+                CustomerGUID = customerGuid, CharacterID = characterId, UserGUID = owner, MapInstanceID = mapInstanceId, now = DateTime.UtcNow
             });
 
             var character = await connection.QuerySingleOrDefaultAsync<Characters>(
                 GenericQueries.GetOwnedCharacterById, parameters, transaction);
             var zone = await connection.QuerySingleOrDefaultAsync<Maps>(
                 GenericQueries.GetZoneName, parameters, transaction);
-            if (character == null || zone == null)
+            var status = await connection.QuerySingleOrDefaultAsync<int>(GenericQueries.GetMapInstanceStatus, parameters, transaction);
+            if (character == null || zone == null || status != 2)
                 return false;
 
             parameters.Add("@ZoneName", zone.ZoneName);
             await connection.ExecuteAsync(GenericQueries.RemoveCharacterFromAllInstances, parameters, transaction);
             await connection.ExecuteAsync(GenericQueries.AddCharacterToInstance, parameters, transaction);
             await connection.ExecuteAsync(GenericQueries.UpdateCharacterZone, parameters, transaction);
+            await connection.ExecuteAsync(GenericQueries.ClaimZoneJoinReservation, parameters, transaction);
             transaction.Commit();
             return true;
         }
@@ -106,6 +108,7 @@ namespace OWSData.Repositories.Implementations.MSSQL
                 var parameters = new DynamicParameters();
                 parameters.Add("@CustomerGUID", customerGUID);
                 parameters.Add("@MapInstanceID", mapInstanceID);
+                parameters.Add("@now", DateTime.UtcNow);
 
                 var outputObject = await Connection.QuerySingleOrDefaultAsync<MapInstances>(GenericQueries.GetMapInstanceStatus,
                     parameters,
@@ -325,60 +328,24 @@ namespace OWSData.Repositories.Implementations.MSSQL
                 }
 
                 //This query has the conditions required to find a Zone Instance to connect the player to
-                parameters.Add("@IsInternalNetworkTestUser", outputCharacter.IsInternalNetworkTestUser);
-                parameters.Add("@SoftPlayerCap", outputMap.SoftPlayerCap);
-                parameters.Add("@PlayerGroupID", outputPlayerGroup.PlayerGroupId);
-                parameters.Add("@MapID", outputMap.MapId);
-                JoinMapByCharName outputJoinMapByCharName = await Connection.QuerySingleOrDefaultAsync<JoinMapByCharName>(MSSQLQueries.GetZoneInstancesByZoneAndGroup,
-                    parameters,
-                    commandType: CommandType.Text);
+                if (playerGroupType > 0 && outputPlayerGroup == null)
+                    return outputObject;
+                await using var routingConnection = (System.Data.Common.DbConnection)Connection;
+                var (instance, host, sendLaunchMessage) = await new LauncherCapacity(routingConnection, false, customerGUID)
+                    .Join(outputMap, outputPlayerGroup?.PlayerGroupId ?? 0, outputCharacter.CharacterId);
+                if (instance == null)
+                    return outputObject;
 
-                //We found a Zone Instance to connect the player to
-                if (outputJoinMapByCharName != null)
-                {
-                    outputObject.NeedToStartupMap = false; //false means that the OWS Instance Launcher will NOT be called to spin up a new Zone Instance
-                    outputObject.WorldServerID = outputJoinMapByCharName.WorldServerID;
-                    outputObject.ServerIP = outputJoinMapByCharName.ServerIP;
-
-                    //If the login username has @localhost in it or if Users.IsInternalNetworkTestUser is set to true, then redirect the client IP to the InternalServerIP (usually 127.0.0.1 on a development PC)
-                    //This is useful if you want to play a game client on the same device (development PC) as the game server while still allowing players from outside the network to connect with an external IP.
-                    if (outputCharacter.IsInternalNetworkTestUser)
-                    {
-                        outputObject.ServerIP = outputJoinMapByCharName.WorldServerIP;
-                    }
-                    outputObject.WorldServerIP = outputJoinMapByCharName.WorldServerIP;
-                    outputObject.WorldServerPort = outputJoinMapByCharName.WorldServerPort;
-                    outputObject.Port = outputJoinMapByCharName.Port;
-                    outputObject.MapInstanceID = outputJoinMapByCharName.MapInstanceID;
-                    outputObject.MapNameToStart = outputMap.MapName;
-                }
-                else
-                {
-                    //We don't have a Zone Instance for the player to connect to, so spin up a new one
-                    MapInstances outputMapInstance = await SpinUpInstance(customerGUID, zoneName, outputPlayerGroup.PlayerGroupId);
-
-                    //Get the World Server row by WorldServerID
-                    parameters.Add("@WorldServerId", outputMapInstance.WorldServerId);
-                    WorldServers outputWorldServers =  await Connection.QuerySingleOrDefaultAsync<WorldServers>(GenericQueries.GetWorldByID,
-                        parameters,
-                        commandType: CommandType.Text);
-
-                    outputObject.NeedToStartupMap = true; //true means that the OWS Instance Launcher will be called to spin up a new Zone Instance
-                    outputObject.WorldServerID = outputMapInstance.WorldServerId;
-                    outputObject.ServerIP = outputWorldServers.ServerIp;
-
-                    //If the login username has @localhost in it or if Users.IsInternalNetworkTestUser is set to true, then redirect the client IP to the InternalServerIP (usually 127.0.0.1 on a development PC)
-                    //This is useful if you want to play a game client on the same device (development PC) as the game server while still allowing players from outside the network to connect with an external IP.
-                    if (outputCharacter.IsInternalNetworkTestUser)
-                    {
-                        outputObject.ServerIP = outputWorldServers.InternalServerIp;
-                    }
-                    outputObject.WorldServerIP = outputWorldServers.InternalServerIp;
-                    outputObject.WorldServerPort = outputWorldServers.Port;
-                    outputObject.Port = outputMapInstance.Port;
-                    outputObject.MapInstanceID = outputMapInstance.MapInstanceId;
-                    outputObject.MapNameToStart = outputMap.MapName;
-                }
+                outputObject.NeedToStartupMap = sendLaunchMessage;
+                outputObject.WorldServerID = host.WorldServerId;
+                outputObject.ServerIP = outputCharacter.IsInternalNetworkTestUser ? host.InternalServerIp : host.ServerIp;
+                outputObject.WorldServerIP = host.InternalServerIp;
+                outputObject.WorldServerPort = host.Port;
+                outputObject.Port = instance.Port;
+                outputObject.MapInstanceID = instance.MapInstanceId;
+                outputObject.MapInstanceStatus = instance.Status;
+                outputObject.MapNameToStart = outputMap.MapName;
+                outputObject.EdgeServerId = instance.EdgeServerId;
             }
 
             return outputObject;
@@ -386,84 +353,8 @@ namespace OWSData.Repositories.Implementations.MSSQL
 
         public async Task<MapInstances> SpinUpInstance(Guid customerGUID, string zoneName, int playerGroupId = 0)
         {
-            using (Connection)
-            {
-                //Used and reused by multiple queries
-                var parameters = new DynamicParameters();
-
-                //Finds the Active World Server with the least number of Zone Instances running on it
-                parameters.Add("@CustomerGUID", customerGUID);
-                parameters.Add("@ZoneName", zoneName);
-                parameters.Add("@PlayerGroupId", playerGroupId);
-                List<WorldServers> outputWorldServers = (List<WorldServers>)await Connection.QueryAsync<WorldServers>(GenericQueries.GetActiveWorldServersByLoad,
-                    parameters,
-                    commandType: CommandType.Text);
-
-                //If there are any Active World Servers
-                if (outputWorldServers.Any())
-                {
-                    int? firstAvailable = null;
-                    foreach (var worldServer in outputWorldServers)
-                    {
-                        //Get a list of the ports in use by Zone Instances running on the specified WorldServerID
-                        parameters.Add("@WorldServerID", worldServer.WorldServerId);
-                        var portsInUse = await Connection.QueryAsync<int>(GenericQueries.GetPortsInUseByWorldServer,
-                            parameters,
-                            commandType: CommandType.Text);
-
-                        //Find the first port number between StartingMapInstancePort and (StartingMapInstancePort + MaxNumberOfInstances) while ignoring any portsInUse
-                        firstAvailable = Enumerable.Range(worldServer.StartingMapInstancePort, worldServer.StartingMapInstancePort + worldServer.MaxNumberOfInstances)
-                            .Except(portsInUse)
-                            .FirstOrDefault();
-
-                        //If the firstAvailable port is valid (greater than StartingMapInstancePort)
-                        if (firstAvailable >= worldServer.StartingMapInstancePort)
-                        {
-                            //Lookup the Zone row based on the ZoneName
-                            Maps outputMaps = await Connection.QuerySingleOrDefaultAsync<Maps>(GenericQueries.GetMapByZoneName,
-                                parameters,
-                                commandType: CommandType.Text);
-
-                            //Add the new Zone Instance row for the instance server we are spinning up
-                            parameters.Add("@MapID", outputMaps.MapId);
-                            parameters.Add("@Port", firstAvailable);
-                            int outputMapInstanceID = await Connection.QuerySingleOrDefaultAsync<int>(MSSQLQueries.AddMapInstance,
-                                parameters,
-                                commandType: CommandType.Text);
-
-                            //Get the recently inserted Zone Instance row
-                            /*
-                            parameters.Add("@MapInstanceID", outputMapInstanceID);
-                            MapInstances outputMapInstances = await Connection.QuerySingleOrDefaultAsync<MapInstances>(GenericQueries.GetMapInstance,
-                                parameters,
-                                commandType: CommandType.Text);
-                            */
-
-                            //Return the inserted Zone Instance row
-                            MapInstances outputMapInstances = new MapInstances() { 
-                                CustomerGuid = customerGUID,
-                                MapId = outputMaps.MapId,
-                                MapInstanceId = outputMapInstanceID,
-                                WorldServerId = worldServer.WorldServerId,
-                                Port = firstAvailable ?? 0,
-                                Status = 1, //Starting up status
-                                PlayerGroupId = playerGroupId,
-                                NumberOfReportedPlayers = 0
-                            };
-
-                            return outputMapInstances;
-                        }
-                    }
-
-                    //No available ports
-                }
-            }
-
-            //No active World Servers were found
-
-            //Log the error
-
-            return new MapInstances { MapInstanceId = -1 };
+            await using var connection = (System.Data.Common.DbConnection)Connection;
+            return await new LauncherCapacity(connection, false, customerGUID).ReserveOnDemand(zoneName, playerGroupId);
         }
 
         public async Task UpdateCharacterStats(UpdateCharacterStats updateCharacterStats)

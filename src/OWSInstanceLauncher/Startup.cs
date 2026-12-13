@@ -10,6 +10,7 @@ using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.HttpsPolicy;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Options;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using OWSData.Repositories.Interfaces;
@@ -45,6 +46,10 @@ namespace OWSInstanceLauncher
 
             //Check appsettings.json file for potential errors
             bool thereWasAStartupError = false;
+            var zoneProfiles = owsInstanceLauncherOptions.Zones;
+            var usesManagedZones = zoneProfiles.Count > 0;
+            var needsUnreal = !usesManagedZones || zoneProfiles.Values.Any(zone => zone.ServerType == OWSShared.Options.ZoneServerType.UE5);
+            var edgeProfiles = zoneProfiles.Values.Where(zone => zone.ServerType == OWSShared.Options.ZoneServerType.NiluxEdgeServer).ToArray();
 
             Log.Information("Checking appsettings.json for errors...");
 
@@ -55,19 +60,19 @@ namespace OWSInstanceLauncher
                 Log.Error("Please enter a valid OWSAPIKey in appsettings.json!");
             }
             //Abort if there is not a valid PathToDedicatedServer in appsettings.json
-            else if (String.IsNullOrEmpty(owsInstanceLauncherOptions.PathToDedicatedServer))
+            else if (needsUnreal && String.IsNullOrEmpty(owsInstanceLauncherOptions.PathToDedicatedServer))
             {
                 thereWasAStartupError = true;
                 Log.Error("Please enter a valid PathToDedicatedServer in appsettings.json!");
             }
             //Check that a file exists at PathToDedicatedServer
-            else if (!File.Exists(OperatingSystemExtension.PathCombine(owsInstanceLauncherOptions.PathToDedicatedServer)))
+            else if (needsUnreal && !File.Exists(OperatingSystemExtension.PathCombine(owsInstanceLauncherOptions.PathToDedicatedServer)))
             {
                 thereWasAStartupError = true;
                 Log.Error("Your PathToDedicatedServer in appsettings.json points to a file that does not exist!  Please either point PathToDedicatedServer to your UE Editor exe or to your packaged UE dedicated server exe!");
             }
             //If using the UE4 editor, make sure there is a project path in Path To UProject
-            else
+            else if (needsUnreal)
             {
                 if (OperatingSystem.IsWindows() && owsInstanceLauncherOptions.PathToDedicatedServer.Contains("Editor.exe") || 
                     OperatingSystem.IsMacOS() && owsInstanceLauncherOptions.PathToDedicatedServer.EndsWith("UnrealEditor") ||
@@ -91,6 +96,27 @@ namespace OWSInstanceLauncher
                         Log.Error("Because you are using UE4Editor.exe or UnrealEditor.exe, your PathToUProject in appsettings.json must contain a path to the uproject file.  Be sure to use escaped (double) backslashes in the path!");
                     }
                 }  
+            }
+
+            if (usesManagedZones && (zoneProfiles.Any(zone => string.IsNullOrWhiteSpace(zone.Key) ||
+                    !Enum.IsDefined(zone.Value.ServerType) || zone.Value.MinimumRunningInstances < 0) ||
+                zoneProfiles.Values.Sum(zone => (long)zone.MinimumRunningInstances) > owsInstanceLauncherOptions.MaxNumberOfInstances ||
+                owsInstanceLauncherOptions.StartingInstancePort is < 1 or > 65535 ||
+                owsInstanceLauncherOptions.MaxNumberOfInstances < 1 ||
+                owsInstanceLauncherOptions.MaxNumberOfInstances > 65536 - owsInstanceLauncherOptions.StartingInstancePort ||
+                Environment.GetEnvironmentVariable(OWSShared.Options.ServerCredentials.LauncherVariable) is not { Length: >= 32 and <= 256 }))
+            {
+                thereWasAStartupError = true;
+                Log.Error("Managed zones require valid counts, a valid port range, and OWS_INSTANCE_LAUNCHER_CREDENTIAL");
+            }
+
+            if (edgeProfiles.Length > 0 && (!File.Exists(owsInstanceLauncherOptions.PathToNiluxEdgeServer) ||
+                edgeProfiles.Any(zone => !File.Exists(zone.EdgeMapConfig)) ||
+                !Uri.TryCreate(owsInstanceLauncherOptions.NiluxTicketRedemptionUrl, UriKind.Absolute, out var redemption) ||
+                redemption.Scheme != Uri.UriSchemeHttps))
+            {
+                thereWasAStartupError = true;
+                Log.Error("Nilux zones require the Edge executable, a map config for each zone, and an HTTPS ticket redemption URL");
             }
 
             //If there was a startup error, don't continue any further.  Wait for shutdown.
@@ -139,7 +165,8 @@ namespace OWSInstanceLauncher
 
             services.AddSimpleInjector(container, options => {
                 options.AddHostedService<TimedHostedService<IInstanceLauncherJob>>();
-                options.AddHostedService<TimedHostedService<IServerHealthMonitoringJob>>();
+                if (owsInstanceLauncherOptions.Zones.Count == 0)
+                    options.AddHostedService<TimedHostedService<IServerHealthMonitoringJob>>();
             });
 
             InitializeContainer(services);
@@ -205,14 +232,19 @@ namespace OWSInstanceLauncher
             //Register RabbitMQ nstance Launcher Messaging
             //container.RegisterSingleton<IInstanceLauncherMessaging, RabbitMQInstanceLauncherMessaging>();
 
-            //Register AWS SQS Instance Launcher Messaging
-            container.RegisterSingleton<IInstanceLauncherMessaging, SQSInstanceLauncherMessaging>();
-
-            //Register our Server Launcher MQ Listener job
-            container.RegisterSingleton<IInstanceLauncherJob, ServerLauncherMQListener>();
-
-            //Register our Server Launcher Health Monitoring Job
-            container.RegisterSingleton<IServerHealthMonitoringJob, ServerLauncherHealthMonitoring>();
+            if (owsInstanceLauncherOptions.Zones.Count > 0)
+                container.RegisterSingleton<IInstanceLauncherJob, ManagedZoneServers>();
+            else
+            {
+                services.AddSingleton<Amazon.SQS.IAmazonSQS>(provider =>
+                {
+                    var sqs = provider.GetRequiredService<IOptions<OWSShared.Options.SQSOptions>>().Value;
+                    return new Amazon.SQS.AmazonSQSClient(Amazon.RegionEndpoint.GetBySystemName(sqs.AWSRegion));
+                });
+                container.RegisterSingleton<IInstanceLauncherMessaging, SQSInstanceLauncherMessaging>();
+                container.RegisterSingleton<IInstanceLauncherJob, ServerLauncherMQListener>();
+                container.RegisterSingleton<IServerHealthMonitoringJob, ServerLauncherHealthMonitoring>();
+            }
 
             var provider = services.BuildServiceProvider();
             container.RegisterInstance<IServiceProvider>(provider);

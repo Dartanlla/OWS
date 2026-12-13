@@ -22,6 +22,8 @@ namespace OWSData.Models.StoredProcs
         public string MapNameToStart { get; set; }
         public int WorldServerID { get; set; }
         public int MapInstanceStatus { get; set; }
+        [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+        public int? EdgeServerId { get; set; }
         public bool NeedToStartupMap { get; set; }
         public bool EnableAutoLoopback { get; set; }
         public bool NoPortForwarding { get; set; }

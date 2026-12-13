@@ -26,6 +26,19 @@ namespace OWSData.Repositories.Implementations.Postgres
 
         private IDbConnection Connection => new NpgsqlConnection(_storageOptions.Value.OWSDBConnectionString);
 
+        public async Task<OWSShared.RequestPayloads.ReconcileLauncherResult> ReconcileLauncher(Guid customerGuid,
+            OWSShared.RequestPayloads.ReconcileLauncherRequest request, string launcherCredential)
+        {
+            await using var connection = (System.Data.Common.DbConnection)Connection;
+            return await new LauncherCapacity(connection, true, customerGuid).Reconcile(request, launcherCredential);
+        }
+
+        public async Task<bool> RetireManagedInstance(Guid customerGuid, int worldServerId, int instanceId)
+        {
+            using var connection = Connection;
+            return await connection.ExecuteAsync(GenericQueries.RetireManagedInstance, new { customerGuid, worldServerId, instanceId }) == 1;
+        }
+
         public async Task<int> AddEdgeServer(Guid customerGuid, string host, int port, bool isActive)
         {
             using var connection = Connection;
@@ -97,7 +110,7 @@ namespace OWSData.Repositories.Implementations.Postgres
         {
             using var connection = Connection;
             return await connection.QuerySingleAsync<long>(GenericQueries.HasReadyAssignment,
-                new { CustomerGUID = tenant, CharacterID = characterId, UserGUID = owner, MapInstanceID = mapInstanceId, EdgeServerID = edgeServerId, Active = true }) > 0;
+                new { CustomerGUID = tenant, CharacterID = characterId, UserGUID = owner, MapInstanceID = mapInstanceId, EdgeServerID = edgeServerId, Active = true, now = DateTime.UtcNow }) > 0;
         }
 
         public async Task<bool> ProvisionEdgeServerCredential(Guid tenant, int edgeServerId, string hash)
@@ -111,7 +124,7 @@ namespace OWSData.Repositories.Implementations.Postgres
         {
             using var connection = Connection;
             return await connection.QuerySingleOrDefaultAsync<Guid?>(GenericQueries.AuthenticateActiveEdgeServer,
-                new { EdgeServerID = edgeServerId, Hash = hash, Active = true });
+                new { EdgeServerID = edgeServerId, Hash = hash, Active = true, now = DateTime.UtcNow });
         }
 
         public async Task<bool> SetEdgeServerReady(Guid tenant, int edgeServerId, string hash)

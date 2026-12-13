@@ -53,6 +53,9 @@ namespace OWSPublicAPI.Requests.Users
                 Log.Information($"GetServerToConnectToStatus: MapInstanceID {MapInstanceID} status is {instance.Status}. Still spinning up.");
             }
 
+            if (instance.EdgeServerId.HasValue)
+                return new OkObjectResult(new { MapInstanceStatus = instance.Status, instance.EdgeServerId, Success = true, ErrorMessage = "" });
+
             return new OkObjectResult(new
             {
                 MapInstanceStatus = instance.Status,

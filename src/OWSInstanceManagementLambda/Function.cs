@@ -176,7 +176,7 @@ public class Function
             string.Equals(header.Key, name, StringComparison.OrdinalIgnoreCase)).Value;
 
         var isEdgeOperation = EdgeServerOperations.TryParseOperation(action, out var edgeOperation);
-        var operation = isEdgeOperation || action is "CheckReadyAssignment" or "GetReadyMapInstances" or "AddMapInstance";
+        var operation = isEdgeOperation || action is "CheckReadyAssignment" or "GetReadyMapInstances" or "AddMapInstance" or "ReconcileLauncher";
         if (operation)
         {
             APIGatewayHttpApiV2ProxyResponse Reply(int status, object payload) => new()
@@ -195,6 +195,13 @@ public class Function
                 var bodyText = proxyRequest.Body ?? "{}";
                 if (proxyRequest.IsBase64Encoded)
                     bodyText = System.Text.Encoding.UTF8.GetString(Convert.FromBase64String(bodyText));
+                if (action == "ReconcileLauncher")
+                {
+                    var request = JsonSerializer.Deserialize<OWSShared.RequestPayloads.ReconcileLauncherRequest>(bodyText, _jsonOptions);
+                    var (launcherStatus, launcherPayload) = await LauncherCapacityOperation.Execute(customerGuid.CustomerGUID,
+                        request, Header(ServerCredentials.LauncherHeader), instanceManagementRepository);
+                    return Reply(launcherStatus, launcherPayload);
+                }
                 if (isEdgeOperation)
                 {
                     var edgeRequest = JsonSerializer.Deserialize<EdgeServerRequest>(bodyText, _jsonOptions);

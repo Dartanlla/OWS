@@ -94,6 +94,45 @@ public class InstanceApiTests
     }
 
     [Theory]
+    [InlineData(false, 1, 401)]
+    [InlineData(true, -1, 400)]
+    [InlineData(true, 1, 200)]
+    public async Task LauncherReconciliationRequiresCredentialAndValidTargets(bool authorized, int count, int status)
+    {
+        const string credential = "launcher-reconciliation-regression-secret";
+        using var setting = new EnvironmentSetting(OWSShared.Options.ServerCredentials.LauncherVariable, credential);
+        var host = new ApiTestHost();
+        var launcher = Guid.NewGuid();
+        var run = Guid.NewGuid();
+        host.Add<IInstanceManagementRepository>((method, args) =>
+        {
+            Assert.Equal(200, status);
+            Assert.Equal(nameof(IInstanceManagementRepository.ReconcileLauncher), method.Name);
+            Assert.Equal(Tenant, args[0]);
+            var request = Assert.IsType<OWSShared.RequestPayloads.ReconcileLauncherRequest>(args[1]);
+            Assert.Equal(launcher, request.LauncherGuid);
+            Assert.Equal(run, request.RunId);
+            var zone = Assert.Single(request.Zones);
+            Assert.Equal("Harbor", zone.ZoneName);
+            Assert.Equal(1, zone.MinimumRunningInstances);
+            return Task.FromResult(new OWSShared.RequestPayloads.ReconcileLauncherResult(3,
+                [new OWSShared.RequestPayloads.LauncherInstanceCommand(17, "Harbor", "UnrealHarbor", 7800, null, false)], null));
+        });
+        var headers = authorized ? new Dictionary<string, string>
+        {
+            [OWSShared.Options.ServerCredentials.LauncherHeader] = credential
+        } : null;
+        await host.VerifyAsync(ApiService.Instance, "POST", Instance + "ReconcileLauncher",
+            new { LauncherGuid = launcher, RunId = run, Zones = new[] { new { ZoneName = "Harbor", MinimumRunningInstances = count } } },
+            reply =>
+            {
+                var body = reply.Json(status);
+                if (status == 200)
+                    Assert.Equal(17, body.Field("Instances")[0].Field("InstanceId").GetInt32());
+            }, headers);
+    }
+
+    [Theory]
     [InlineData(0)]
     [InlineData(6)]
     public async Task PlayerCountUpdatesIncludeAnEmptyServer(int players)
@@ -215,6 +254,13 @@ public class InstanceApiTests
     public async Task InstanceLifecyclePublishesOneMessageToTheCorrectWorldServer(bool spinUp)
     {
         var host = new ApiTestHost();
+        if (!spinUp)
+            host.Add<IInstanceManagementRepository>((method, args) =>
+            {
+                Assert.Equal(nameof(IInstanceManagementRepository.RetireManagedInstance), method.Name);
+                Assert.Equal(new object[] { Tenant, 3, 17 }, args);
+                return Task.FromResult(false);
+            });
         int messages = 0;
         host.Add<IInstanceLauncherMessaging>((method, args) =>
         {

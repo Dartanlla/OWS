@@ -17,7 +17,16 @@ namespace OWSData.SQL
             WHERE CustomerGUID = @CustomerGUID AND EdgeServerID = @EdgeServerID";
 
         public static readonly string AuthenticateActiveEdgeServer = @"SELECT CustomerGUID FROM EdgeServers
-            WHERE EdgeServerID = @EdgeServerID AND IsActive = @Active AND ServerCredentialHash = @Hash";
+            WHERE EdgeServerID = @EdgeServerID AND IsActive = @Active AND ServerCredentialHash = @Hash
+                AND NOT EXISTS (SELECT 1 FROM MapInstances I JOIN WorldServers W
+                    ON W.CustomerGUID = I.CustomerGUID AND W.WorldServerID = I.WorldServerID
+                    WHERE I.CustomerGUID = EdgeServers.CustomerGUID AND I.EdgeServerID = EdgeServers.EdgeServerID
+                        AND (I.Status <> 2 OR W.ActiveStartTime IS NULL OR W.LauncherLeaseUntilUtc <= @now))";
+
+        public static readonly string RetireManagedInstance = @"UPDATE MapInstances SET Status = 3
+            WHERE CustomerGUID = @customerGuid AND WorldServerID = @worldServerId AND MapInstanceID = @instanceId
+                AND EXISTS (SELECT 1 FROM WorldServers W WHERE W.CustomerGUID = @customerGuid
+                    AND W.WorldServerID = @worldServerId AND W.LauncherRunId IS NOT NULL)";
 
 	    #region System Queries
 
@@ -171,6 +180,10 @@ namespace OWSData.SQL
                 INNER JOIN MapInstances M ON M.CustomerGUID = A.CustomerGUID AND M.MapInstanceID = A.MapInstanceID
                 WHERE A.CustomerGUID = @CustomerGUID AND A.CharacterID = @CharacterID
                   AND C.UserGUID = @UserGUID AND M.MapInstanceID = @MapInstanceID AND M.Status = 2
+                  AND (M.EdgeServerID IS NULL OR M.EdgeServerID = @EdgeServerID)
+                  AND NOT EXISTS (SELECT 1 FROM WorldServers W WHERE W.CustomerGUID = M.CustomerGUID
+                      AND W.WorldServerID = M.WorldServerID AND W.LauncherRunId IS NOT NULL
+                      AND (W.ActiveStartTime IS NULL OR W.LauncherLeaseUntilUtc <= @now))
                   AND EXISTS (SELECT 1 FROM EdgeServers E WHERE E.CustomerGUID = A.CustomerGUID
                       AND E.EdgeServerID = @EdgeServerID AND E.IsActive = @Active AND E.ServerCredentialHash IS NOT NULL)";
 
@@ -411,10 +424,16 @@ namespace OWSData.SQL
 				AND (WS.ServerIP = @ServerIP OR InternalServerIP = @ServerIP)
 				AND MI.Port = @Port";
 
-        public static readonly string GetMapInstanceStatus = @"SELECT Status
+        public static readonly string ClaimZoneJoinReservation = @"UPDATE ZoneJoinReservations SET Claimed = 1
+                WHERE CustomerGUID = @CustomerGUID AND CharacterID = @CharacterID AND MapInstanceID = @MapInstanceID";
+
+        public static readonly string GetMapInstanceStatus = @"SELECT Status, EdgeServerID
 				FROM MapInstances
 				WHERE CustomerGUID = @CustomerGUID
-				  AND MapInstanceID = @MapInstanceID";
+				  AND MapInstanceID = @MapInstanceID
+                  AND NOT EXISTS (SELECT 1 FROM WorldServers W WHERE W.CustomerGUID = MapInstances.CustomerGUID
+                      AND W.WorldServerID = MapInstances.WorldServerID AND W.LauncherRunId IS NOT NULL
+                      AND (W.ActiveStartTime IS NULL OR W.LauncherLeaseUntilUtc <= @now))";
 
         public static readonly string GetMapByZoneName = @"SELECT *
 				FROM Maps
@@ -435,7 +454,7 @@ namespace OWSData.SQL
         public static readonly string UpdateMapInstanceStatus = @"UPDATE MapInstances
 				SET Status = @MapInstanceStatus
 				WHERE CustomerGUID = @CustomerGUID
-				  AND MapInstanceID = @MapInstanceID";
+				  AND MapInstanceID = @MapInstanceID AND Status <> 3 AND EdgeServerID IS NULL";
 
         #endregion
 

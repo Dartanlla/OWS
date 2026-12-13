@@ -15,5 +15,7 @@ namespace OWSData.Models.Tables
         public int NumberOfReportedPlayers { get; set; }
         public DateTime? LastUpdateFromServer { get; set; }
         public DateTime? LastServerEmptyDate { get; set; }
+        public int IsMinimumInstance { get; set; }
+        public int? EdgeServerId { get; set; }
     }
 }

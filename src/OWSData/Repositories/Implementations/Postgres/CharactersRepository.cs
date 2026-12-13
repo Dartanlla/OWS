@@ -35,20 +35,22 @@ namespace OWSData.Repositories.Implementations.Postgres
             using var transaction = connection.BeginTransaction(IsolationLevel.Serializable);
             var parameters = new DynamicParameters(new
             {
-                CustomerGUID = customerGuid, CharacterID = characterId, UserGUID = owner, MapInstanceID = mapInstanceId
+                CustomerGUID = customerGuid, CharacterID = characterId, UserGUID = owner, MapInstanceID = mapInstanceId, now = DateTime.UtcNow
             });
 
             var character = await connection.QuerySingleOrDefaultAsync<Characters>(
                 GenericQueries.GetOwnedCharacterById, parameters, transaction);
             var zone = await connection.QuerySingleOrDefaultAsync<Maps>(
                 GenericQueries.GetZoneName, parameters, transaction);
-            if (character == null || zone == null)
+            var status = await connection.QuerySingleOrDefaultAsync<int>(GenericQueries.GetMapInstanceStatus, parameters, transaction);
+            if (character == null || zone == null || status != 2)
                 return false;
 
             parameters.Add("@ZoneName", zone.ZoneName);
             await connection.ExecuteAsync(GenericQueries.RemoveCharacterFromAllInstances, parameters, transaction);
             await connection.ExecuteAsync(GenericQueries.AddCharacterToInstance, parameters, transaction);
             await connection.ExecuteAsync(GenericQueries.UpdateCharacterZone, parameters, transaction);
+            await connection.ExecuteAsync(GenericQueries.ClaimZoneJoinReservation, parameters, transaction);
             transaction.Commit();
             return true;
         }
@@ -105,6 +107,7 @@ namespace OWSData.Repositories.Implementations.Postgres
                 var parameters = new DynamicParameters();
                 parameters.Add("@CustomerGUID", customerGUID);
                 parameters.Add("@MapInstanceID", mapInstanceID);
+                parameters.Add("@now", DateTime.UtcNow);
 
                 var outputObject = await connection.QuerySingleOrDefaultAsync<MapInstances>(GenericQueries.GetMapInstanceStatus,
                     parameters,
@@ -332,71 +335,24 @@ namespace OWSData.Repositories.Implementations.Postgres
                     outputPlayerGroup.PlayerGroupId = 0;
                 }
 
-                parameters.Add("@IsInternalNetworkTestUser", outputCharacter.IsInternalNetworkTestUser);
-                parameters.Add("@SoftPlayerCap", outputMap.SoftPlayerCap);
-                parameters.Add("@PlayerGroupID", outputPlayerGroup.PlayerGroupId);
-                parameters.Add("@MapID", outputMap.MapId);
+                if (playerGroupType > 0 && outputPlayerGroup == null)
+                    return outputObject;
+                await using var routingConnection = (System.Data.Common.DbConnection)Connection;
+                var (instance, host, sendLaunchMessage) = await new LauncherCapacity(routingConnection, true, customerGUID)
+                    .Join(outputMap, outputPlayerGroup?.PlayerGroupId ?? 0, outputCharacter.CharacterId);
+                if (instance == null)
+                    return outputObject;
 
-                JoinMapByCharName outputJoinMapByCharName = await connection.QuerySingleOrDefaultAsync<JoinMapByCharName>(PostgresQueries.GetZoneInstancesByZoneAndGroup,
-                    parameters,
-                    commandType: CommandType.Text);
-
-                if (outputJoinMapByCharName != null)
-                {
-                    outputObject.NeedToStartupMap = false;
-                    outputObject.WorldServerID = outputJoinMapByCharName.WorldServerID;
-                    outputObject.ServerIP = outputJoinMapByCharName.ServerIP;
-                    if (outputCharacter.IsInternalNetworkTestUser)
-                    {
-                        outputObject.ServerIP = outputJoinMapByCharName.WorldServerIP;
-                    }
-                    outputObject.WorldServerIP = outputJoinMapByCharName.WorldServerIP;
-                    outputObject.WorldServerPort = outputJoinMapByCharName.WorldServerPort;
-                    outputObject.Port = outputJoinMapByCharName.Port;
-                    outputObject.MapInstanceID = outputJoinMapByCharName.MapInstanceID;
-                    outputObject.MapNameToStart = outputMap.MapName;
-                }
-                else
-                {
-                    MapInstances outputMapInstance = await SpinUpInstance(customerGUID, zoneName, outputPlayerGroup.PlayerGroupId);
-
-                    if (outputMapInstance.WorldServerId < 1)
-                    {
-                        Console.WriteLine("Failed to spin up Server Instance!");
-                        return outputObject;
-                    }
-
-                    parameters.Add("@WorldServerId", outputMapInstance.WorldServerId);
-
-                    WorldServers outputWorldServers =  await connection.QuerySingleOrDefaultAsync<WorldServers>(GenericQueries.GetWorldByID,
-                        parameters,
-                        commandType: CommandType.Text);
-
-                    if (outputWorldServers == null)
-                    {
-                        Console.WriteLine($"Failed to find Server Instance for World ServerId: {outputMapInstance.WorldServerId}");
-                        return outputObject;
-                    }
-
-                    outputObject.NeedToStartupMap = true;
-                    outputObject.WorldServerID = outputMapInstance.WorldServerId;
-                    outputObject.ServerIP = outputWorldServers.ServerIp;
-                    if (outputCharacter.IsInternalNetworkTestUser)
-                    {
-                        outputObject.ServerIP = outputWorldServers.InternalServerIp;
-                    }
-                    outputObject.WorldServerIP = outputWorldServers.InternalServerIp;
-                    outputObject.WorldServerPort = outputWorldServers.Port;
-                    outputObject.Port = outputMapInstance.Port;
-                    outputObject.MapInstanceID = outputMapInstance.MapInstanceId;
-                    outputObject.MapNameToStart = outputMap.MapName;
-                }
-
-                if (outputCharacter.IsInternalNetworkTestUser)
-                {
-                    outputObject.ServerIP = "127.0.0.1";
-                }
-
+                outputObject.NeedToStartupMap = sendLaunchMessage;
+                outputObject.WorldServerID = host.WorldServerId;
+                outputObject.ServerIP = outputCharacter.IsInternalNetworkTestUser ? "127.0.0.1" : host.ServerIp;
+                outputObject.WorldServerIP = host.InternalServerIp;
+                outputObject.WorldServerPort = host.Port;
+                outputObject.Port = instance.Port;
+                outputObject.MapInstanceID = instance.MapInstanceId;
+                outputObject.MapInstanceStatus = instance.Status;
+                outputObject.MapNameToStart = outputMap.MapName;
+                outputObject.EdgeServerId = instance.EdgeServerId;
             }
 
             return outputObject;
@@ -404,57 +360,8 @@ namespace OWSData.Repositories.Implementations.Postgres
 
         public async Task<MapInstances> SpinUpInstance(Guid customerGUID, string zoneName, int playerGroupId = 0)
         {
-            using (var connection = (NpgsqlConnection)Connection)
-            {
-                var parameters = new DynamicParameters();
-                parameters.Add("@CustomerGUID", customerGUID);
-                parameters.Add("@ZoneName", zoneName);
-                parameters.Add("@PlayerGroupId", playerGroupId);
-
-                List<WorldServers> outputWorldServers = (List<WorldServers>)await connection.QueryAsync<WorldServers>(GenericQueries.GetActiveWorldServersByLoad,
-                    parameters,
-                    commandType: CommandType.Text);
-
-                if (outputWorldServers.Any())
-                {
-                    foreach (var worldServer in outputWorldServers)
-                    {
-                        var portsInUse = await connection.QueryAsync<int>(GenericQueries.GetPortsInUseByWorldServer,
-                            parameters,
-                            commandType: CommandType.Text);
-
-                        int? firstAvailable = Enumerable.Range(worldServer.StartingMapInstancePort, worldServer.StartingMapInstancePort + worldServer.MaxNumberOfInstances)
-                            .Except(portsInUse)
-                            .FirstOrDefault();
-
-                        if (firstAvailable >= worldServer.StartingMapInstancePort)
-                        {
-
-                            Maps outputMaps = await connection.QuerySingleOrDefaultAsync<Maps>(GenericQueries.GetMapByZoneName,
-                                parameters,
-                                commandType: CommandType.Text);
-
-                            parameters.Add("@WorldServerID", worldServer.WorldServerId);
-                            parameters.Add("@MapID", outputMaps.MapId);
-                            parameters.Add("@Port", firstAvailable);
-
-                            int outputMapInstanceId = await connection.QuerySingleOrDefaultAsync<int>(PostgresQueries.AddMapInstance,
-                                parameters,
-                                commandType: CommandType.Text);
-
-                            parameters.Add("@MapInstanceID", outputMapInstanceId);
-
-                            MapInstances outputMapInstances = await connection.QuerySingleOrDefaultAsync<MapInstances>(GenericQueries.GetMapInstance,
-                                parameters,
-                                commandType: CommandType.Text);
-
-                            return outputMapInstances;
-                        }
-                    }
-                }
-            }
-
-            return new MapInstances { MapInstanceId = -1 };
+            await using var connection = (System.Data.Common.DbConnection)Connection;
+            return await new LauncherCapacity(connection, true, customerGUID).ReserveOnDemand(zoneName, playerGroupId);
         }
 
         public async Task UpdateCharacterStats(UpdateCharacterStats updateCharacterStats)

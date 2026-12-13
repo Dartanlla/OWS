@@ -70,6 +70,7 @@ public class ApiSurfaceTests
         POST /api/Instance/GetZoneInstancesForWorldServer
         POST /api/Instance/GetZoneInstancesForZone
         POST /api/Instance/ProvisionEdgeServerCredential
+        POST /api/Instance/ReconcileLauncher
         POST /api/Instance/RedeemExternalConnectionTicket
         POST /api/Instance/RegisterLauncher
         POST /api/Instance/RevokeEdgeServerCredential

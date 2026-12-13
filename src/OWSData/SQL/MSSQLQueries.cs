@@ -51,7 +51,7 @@ namespace OWSData.SQL
 					tbl.ServerStatus = row.ServerStatus,
 					tbl.InternalServerIP = row.InternalServerIP,
 					tbl.StartingMapInstancePort = row.StartingMapInstancePort,
-					tbl.ZoneServerGUID = row.ZoneServerGUID;";
+					tbl.ServerIP = row.ServerIP;";
 
         public static readonly string GetUserSessionSQL = @"SELECT US.CustomerGUID, US.UserGUID, US.UserSessionGUID, US.LoginDate, US.SelectedCharacterName,
 	            U.Email, U.FirstName, U.LastName, U.CreateDate, U.LastAccess, U.Role,
@@ -93,11 +93,11 @@ namespace OWSData.SQL
 		public static readonly string UpdateNumberOfPlayersSQL = @"UPDATE MI
 				SET NumberOfReportedPlayers=@NumberOfReportedPlayers,
 				LastUpdateFromServer=GETDATE(),
-				LastServerEmptyDate=(CASE WHEN @NumberOfReportedPlayers = 0 AND NumberOfReportedPlayers > 0 THEN GETDATE() ELSE (CASE WHEN NumberOfReportedPlayers = 0 AND @NumberOfReportedPlayers > 0 THEN NULL ELSE LastServerEmptyDate END) END),
+				LastServerEmptyDate=(CASE WHEN @NumberOfReportedPlayers = 0 THEN COALESCE(LastServerEmptyDate, GETDATE()) ELSE NULL END),
 				[Status]=2
 				FROM MapInstances MI
 				WHERE CustomerGUID=@CustomerGUID
-					AND MapInstanceID=@ZoneInstanceID";
+					AND MapInstanceID=@ZoneInstanceID AND Status <> 3 AND EdgeServerID IS NULL";
 
 		public static readonly string UpdateWorldServerSQL = @"UPDATE WorldServers
 				SET ActiveStartTime=GETDATE(),
@@ -172,7 +172,9 @@ namespace OWSData.SQL
 
 		public static readonly string GetAllInactiveMapInstances = @"SELECT MapInstanceID
                 FROM MapInstances
-                WHERE LastUpdateFromServer < DATEADD(minute, @MapMinutes, GETDATE()) AND CustomerGUID = @CustomerGUID";
+                WHERE LastUpdateFromServer < DATEADD(minute, @MapMinutes, GETDATE()) AND CustomerGUID = @CustomerGUID AND NOT EXISTS (SELECT 1 FROM WorldServers W
+                    WHERE W.CustomerGUID = MapInstances.CustomerGUID AND W.WorldServerID = MapInstances.WorldServerID
+                      AND W.LauncherRunId IS NOT NULL)";
 
 		public static readonly string GetMapInstancesByWorldServerID = @"SELECT MI.*, M.SoftPlayerCap, M.HardPlayerCap, M.MapName, M.MapMode, M.MinutesToShutdownAfterEmpty, 
 				DateDiff(minute, ISNULL(MI.LastServerEmptyDate, GETDATE()), GETDATE()) as MinutesServerHasBeenEmpty,
@@ -182,29 +184,6 @@ namespace OWSData.SQL
 				WHERE M.CustomerGUID = @CustomerGUID
 				AND MI.WorldServerID = @WorldServerID";
 
-        public static readonly string GetZoneInstancesByZoneAndGroup = @"SELECT TOP 1
-					  WS.ServerIP AS ServerIP
-					, WS.InternalServerIP AS WorldServerIP
-					, WS.Port AS WorldServerPort
-					, MI.Port
-     				, MI.MapInstanceID
-     				, WS.WorldServerID
-     				, MI.Status AS MapInstanceStatus
-				FROM WorldServers WS
-				LEFT JOIN MapInstances MI 
-					ON MI.WorldServerID = WS.WorldServerID 
-					AND MI.CustomerGUID = WS.CustomerGUID
-				LEFT JOIN CharOnMapInstance CMI 
-					ON CMI.MapInstanceID = MI.MapInstanceID 
-					AND CMI.CustomerGUID = MI.CustomerGUID
-				WHERE MI.MapID = @MapID
-				AND WS.ActiveStartTime IS NOT NULL
-				AND WS.CustomerGUID = @CustomerGUID
-				AND MI.NumberOfReportedPlayers < @SoftPlayerCap 
-				AND (MI.PlayerGroupID = @PlayerGroupID OR @PlayerGroupID = 0)
-				AND MI.Status = 2
-				GROUP BY MI.MapInstanceID, WS.ServerIP, MI.Port, WS.WorldServerID, WS.InternalServerIP, WS.Port, MI.Status
-				ORDER BY COUNT(DISTINCT CMI.CharacterID)";
 
 		#endregion
 

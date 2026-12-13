@@ -44,10 +44,11 @@ namespace OWSData.SQL
 ON CONFLICT ON CONSTRAINT ak_zoneservers
     DO UPDATE SET MaxNumberOfInstances    = @MaxNumberOfInstances,
                   Port                    = 8081,
-                  ServerStatus            = 0,
                   InternalServerIP        = @InternalServerIP,
                   StartingMapInstancePort = @StartingMapInstancePort,
-                  ZoneServerGUID          = @ZoneServerGUID::UUID;";
+                  ServerIP                = @ServerIP
+    WHERE WorldServers.LauncherRunId IS NULL OR WorldServers.ActiveStartTime IS NULL
+        OR WorldServers.LauncherLeaseUntilUtc <= CURRENT_TIMESTAMP;";
 
 	    public static readonly string GetAbilities = @"SELECT AB.*, AT.AbilityTypeName
 				FROM Abilities AB
@@ -96,10 +97,10 @@ ON CONFLICT ON CONSTRAINT ak_zoneservers
 		public static readonly string UpdateNumberOfPlayersSQL = @"UPDATE MapInstances
 				SET NumberOfReportedPlayers = @NumberOfReportedPlayers,
 				LastUpdateFromServer=NOW(),
-				LastServerEmptyDate=(CASE WHEN @NumberOfReportedPlayers = 0 AND NumberOfReportedPlayers > 0 THEN NOW() ELSE (CASE WHEN NumberOfReportedPlayers = 0 AND @NumberOfReportedPlayers > 0 THEN NULL ELSE LastServerEmptyDate END) END),
+				LastServerEmptyDate=(CASE WHEN @NumberOfReportedPlayers = 0 THEN COALESCE(LastServerEmptyDate, NOW()) ELSE NULL END),
 				Status=2
 				WHERE CustomerGUID=@CustomerGUID
-					AND MapInstanceID=@ZoneInstanceID";
+					AND MapInstanceID=@ZoneInstanceID AND Status <> 3 AND EdgeServerID IS NULL";
 
 		public static readonly string UpdateWorldServerSQL = @"UPDATE WorldServers
 				SET ActiveStartTime=NOW(),
@@ -179,7 +180,9 @@ ON CONFLICT ON CONSTRAINT ak_zoneservers
 
 		public static readonly string GetAllInactiveMapInstances = @"SELECT MapInstanceID
                 FROM MapInstances
-                WHERE LastUpdateFromServer < CURRENT_TIMESTAMP - (@MapMinutes || ' minutes')::INTERVAL AND CustomerGUID = @CustomerGUID";
+                WHERE LastUpdateFromServer < CURRENT_TIMESTAMP - (@MapMinutes || ' minutes')::INTERVAL AND CustomerGUID = @CustomerGUID AND NOT EXISTS (SELECT 1 FROM WorldServers W
+                    WHERE W.CustomerGUID = MapInstances.CustomerGUID AND W.WorldServerID = MapInstances.WorldServerID
+                      AND W.LauncherRunId IS NOT NULL)";
 
 		public static readonly string GetMapInstancesByWorldServerID = @"SELECT MI.*, M.SoftPlayerCap, M.HardPlayerCap, M.MapName, M.MapMode, M.MinutesToShutdownAfterEmpty, 
 		       FLOOR(EXTRACT(EPOCH FROM NOW()::TIMESTAMP - MI.LastServerEmptyDate) / 60)  AS MinutesServerHasBeenEmpty,
@@ -225,29 +228,6 @@ ON CONFLICT ON CONSTRAINT ak_zoneservers
 				@SoftPlayerCap, @HardPlayerCap, @MapMode
 			WHERE NOT EXISTS (SELECT 1 FROM ExistingMap)";
 
-        public static readonly string GetZoneInstancesByZoneAndGroup = @"SELECT WS.ServerIP AS ServerIP
-					, WS.InternalServerIP AS WorldServerIP
-					, WS.Port AS WorldServerPort
-					, MI.Port
-     				, MI.MapInstanceID
-     				, WS.WorldServerID
-     				, MI.Status AS MapInstanceStatus
-				FROM WorldServers WS
-				LEFT JOIN MapInstances MI 
-					ON MI.WorldServerID = WS.WorldServerID 
-					AND MI.CustomerGUID = WS.CustomerGUID
-				LEFT JOIN CharOnMapInstance CMI 
-					ON CMI.MapInstanceID = MI.MapInstanceID 
-					AND CMI.CustomerGUID = MI.CustomerGUID
-				WHERE MI.MapID = @MapID
-				AND WS.ActiveStartTime IS NOT NULL
-				AND WS.CustomerGUID = @CustomerGUID
-				AND MI.NumberOfReportedPlayers < @SoftPlayerCap 
-				AND (MI.PlayerGroupID = @PlayerGroupID OR @PlayerGroupID = 0)
-				AND MI.Status = 2
-				GROUP BY MI.MapInstanceID, WS.ServerIP, MI.Port, WS.WorldServerID, WS.InternalServerIP, WS.Port, MI.Status
-				ORDER BY COUNT(DISTINCT CMI.CharacterID)
-				LIMIT 1";
 
 		public static readonly string RemoveMapInstances = @"DELETE FROM MapInstances WHERE CustomerGUID = @CustomerGUID AND MapInstanceID = ANY(@MapInstances)";
 

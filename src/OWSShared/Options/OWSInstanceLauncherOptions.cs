@@ -16,6 +16,22 @@
         public bool UseServerLog { get; set; }
         public bool UseNoSteam { get; set; }
         public string OtherCustomFlags { get; set; }
+        public string PathToNiluxEdgeServer { get; set; }
+        public string NiluxTicketRedemptionUrl { get; set; }
+        public System.Collections.Generic.Dictionary<string, LauncherZoneOptions> Zones { get; set; } = new();
 
+    }
+
+    public enum ZoneServerType
+    {
+        UE5,
+        NiluxEdgeServer
+    }
+
+    public sealed class LauncherZoneOptions
+    {
+        public ZoneServerType ServerType { get; set; }
+        public int MinimumRunningInstances { get; set; }
+        public string EdgeMapConfig { get; set; }
     }
 }

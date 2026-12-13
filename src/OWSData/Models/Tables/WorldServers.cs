@@ -14,5 +14,7 @@ namespace OWSData.Models.Tables
         public byte ServerStatus { get; set; }
         public string InternalServerIp { get; set; }
         public int StartingMapInstancePort { get; set; }
+        public Guid? LauncherRunId { get; set; }
+        public DateTime? LauncherLeaseUntilUtc { get; set; }
     }
 }

@@ -11,6 +11,9 @@ namespace OWSData.Repositories.Interfaces
     public interface IInstanceManagementRepository
     {
         Task<int> AddEdgeServer(Guid customerGuid, string host, int port, bool isActive);
+        Task<OWSShared.RequestPayloads.ReconcileLauncherResult> ReconcileLauncher(Guid customerGuid,
+            OWSShared.RequestPayloads.ReconcileLauncherRequest request, string launcherCredential);
+        Task<bool> RetireManagedInstance(Guid customerGuid, int worldServerId, int instanceId);
         Task<EdgeServers> GetEdgeServer(Guid customerGuid, int edgeServerId);
         Task<IEnumerable<EdgeServers>> GetEdgeServers(Guid customerGuid, bool? isActive);
         Task<bool> UpdateEdgeServer(Guid customerGuid, int edgeServerId, string host, int port, bool isActive);
