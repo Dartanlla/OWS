@@ -199,7 +199,7 @@ services:
 
   # OWS Content Cache (MinIO - internal only)
   owscontentcache:
-    image: minio/minio:latest
+    image: pgsty/minio:RELEASE.2026-08-04T00-00-00Z
     command: server /data --console-address ":9001"
     environment:
       - MINIO_ROOT_USER=${MINIO_ROOT_USER}
