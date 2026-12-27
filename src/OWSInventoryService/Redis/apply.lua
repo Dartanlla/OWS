@@ -194,7 +194,8 @@ elseif c.operation == 'claimLoot' then
     -- under the same reward ID when the container has none left.
     local moved = placement(source, box, c.slotNumber)
     moved.rewardId = nil
-    if not box.slotted and source.quantity < source.maxStack then
+    -- A full stack stays whole while there is a space for it.
+    if not box.slotted and (source.quantity < source.maxStack or box.capacity and box.occupied >= box.capacity) then
         local prefix = stackPrefix(moved)
         for _, entry in ipairs(redis.call('ZREVRANGEBYLEX', index, '[' .. prefix .. '\255', '[' .. prefix, 'LIMIT', 0, 64)) do
             local target = item(string.sub(entry, -36))

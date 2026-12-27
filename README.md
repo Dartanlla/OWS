@@ -49,6 +49,8 @@ See [OWSTests coverage and prerequisites](src/OWSTests/README.md).
 
 [OWSInventoryService setup and API](docs/api/owsinventoryservice.md)
 
+[OWSLootService setup and API](docs/api/owslootservice.md)
+
 ### Nilux external connection tickets
 
 `POST /api/Users/ExternalConnectionTicket` accepts `UserSessionGUID`, the shared

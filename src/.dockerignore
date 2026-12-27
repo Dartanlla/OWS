@@ -3,6 +3,7 @@
 **/.env
 **/.env.tickets
 **/.env.inventory
+**/.env.loot
 **/.git
 **/.gitignore
 **/.project

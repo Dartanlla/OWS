@@ -1,0 +1,11 @@
+{
+  "configuration": "Release",
+  "framework": "net10.0",
+  "function-name": "OWSLootServiceLambda",
+  "function-runtime": "dotnet10",
+  "function-architecture": "x86_64",
+  "function-handler": "OWSLootServiceLambda",
+  "function-memory-size": 512,
+  "function-timeout": 15,
+  "package-type": "Zip"
+}
