@@ -95,15 +95,44 @@ CREATE TABLE IF NOT EXISTS ows_inventory.receipts (
 );
 CREATE INDEX IF NOT EXISTS inventory_receipt_expiry ON ows_inventory.receipts (issued_at);
 
+-- One row per reward ID, kept forever so a reward can't be staged twice. A returned reward without an item was
+-- returned before it was ever staged: the row then only blocks a late stageLoot.
 CREATE TABLE IF NOT EXISTS ows_inventory.loot (
     customer_guid uuid NOT NULL,
     character_id integer NOT NULL,
     reward_id uuid NOT NULL,
-    item_instance_id uuid NOT NULL,
-    claimed boolean NOT NULL DEFAULT false,
+    item_instance_id uuid,
+    state text NOT NULL DEFAULT 'staged',
+    returned_quantity integer,
+    claimed boolean GENERATED ALWAYS AS (state = 'claimed') STORED,
     PRIMARY KEY (customer_guid, character_id, reward_id),
     FOREIGN KEY (customer_guid, character_id) REFERENCES ows_inventory.owners ON DELETE CASCADE
 );
+
+DO $$
+BEGIN
+    -- Upgrade a table made before returnLoot existed. "claimed" stays readable for an API that isn't updated yet.
+    IF NOT EXISTS (SELECT FROM pg_attribute WHERE attrelid = 'ows_inventory.loot'::regclass
+                   AND attname = 'state' AND NOT attisdropped) THEN
+        ALTER TABLE ows_inventory.loot
+            ALTER COLUMN item_instance_id DROP NOT NULL,
+            ADD COLUMN state text NOT NULL DEFAULT 'staged',
+            ADD COLUMN returned_quantity integer;
+        UPDATE ows_inventory.loot SET state = 'claimed' WHERE claimed;
+        ALTER TABLE ows_inventory.loot DROP COLUMN claimed;
+        ALTER TABLE ows_inventory.loot
+            ADD COLUMN claimed boolean GENERATED ALWAYS AS (state = 'claimed') STORED;
+    END IF;
+    IF NOT EXISTS (SELECT FROM pg_constraint WHERE conrelid = 'ows_inventory.loot'::regclass
+                   AND conname = 'inventory_loot_state') THEN
+        ALTER TABLE ows_inventory.loot ADD CONSTRAINT inventory_loot_state CHECK (
+            state IN ('staged', 'claimed', 'returned')
+            AND (item_instance_id IS NOT NULL OR state = 'returned')
+            AND (returned_quantity IS NOT NULL) = (state = 'returned' AND item_instance_id IS NOT NULL)
+            AND (returned_quantity IS NULL OR returned_quantity > 0));
+    END IF;
+END
+$$;
 
 CREATE TABLE IF NOT EXISTS ows_inventory.buckets (
     bucket integer PRIMARY KEY,
@@ -141,6 +170,7 @@ DECLARE
     entry jsonb;
     changed jsonb;
     entry_state jsonb;
+    reward_state text;
     tenant uuid;
     character integer;
     next_revision bigint;
@@ -154,7 +184,7 @@ BEGIN
     SET CONSTRAINTS ows_inventory.inventory_unique_slot DEFERRED;
 
     FOR entry IN SELECT value FROM jsonb_array_elements(p_events) LOOP
-        IF (entry->>'sequence')::bigint <> checkpoint.sequence + 1 OR (entry->>'schemaVersion')::int <> 1 THEN
+        IF (entry->>'sequence')::bigint <> checkpoint.sequence + 1 OR (entry->>'schemaVersion')::int NOT IN (1, 2) THEN
             RAISE EXCEPTION 'Invalid inventory journal sequence or schema';
         END IF;
 
@@ -217,20 +247,25 @@ BEGIN
             END IF;
         END LOOP;
 
-        changed := entry->'loot';
-        IF changed IS NOT NULL THEN
-            IF (changed->>'claimed')::boolean THEN
-                UPDATE ows_inventory.loot SET claimed = true
-                WHERE customer_guid = tenant AND character_id = character AND reward_id = (changed->>'rewardId')::uuid
-                  AND item_instance_id = (changed->>'itemInstanceId')::uuid AND NOT claimed;
-                IF NOT FOUND THEN
-                    RAISE EXCEPTION 'Invalid inventory loot claim';
-                END IF;
+        -- Schema 1 events, queued before an upgrade, carry a single "loot" object with a claimed flag.
+        FOR changed IN SELECT value FROM jsonb_array_elements(
+            coalesce(entry->'rewards', jsonb_build_array(entry->'loot'))) WHERE jsonb_typeof(value) = 'object'
+        LOOP
+            reward_state := coalesce(changed->>'state',
+                CASE WHEN (changed->>'claimed')::boolean THEN 'claimed' ELSE 'staged' END);
+            IF reward_state = 'staged' OR changed->>'itemInstanceId' IS NULL THEN
+                INSERT INTO ows_inventory.loot (customer_guid, character_id, reward_id, item_instance_id, state)
+                VALUES (tenant, character, (changed->>'rewardId')::uuid, (changed->>'itemInstanceId')::uuid, reward_state);
             ELSE
-                INSERT INTO ows_inventory.loot (customer_guid, character_id, reward_id, item_instance_id)
-                VALUES (tenant, character, (changed->>'rewardId')::uuid, (changed->>'itemInstanceId')::uuid);
+                UPDATE ows_inventory.loot
+                SET state = reward_state, returned_quantity = (changed->>'returnedQuantity')::integer
+                WHERE customer_guid = tenant AND character_id = character AND reward_id = (changed->>'rewardId')::uuid
+                  AND item_instance_id = (changed->>'itemInstanceId')::uuid AND state = 'staged';
+                IF NOT FOUND THEN
+                    RAISE EXCEPTION 'Invalid inventory loot %', reward_state;
+                END IF;
             END IF;
-        END IF;
+        END LOOP;
 
         INSERT INTO ows_inventory.receipts (customer_guid, character_id, command_id, issued_at, revision, payload)
         VALUES (tenant, character, (entry->>'commandId')::uuid, (entry->>'issuedAt')::bigint, next_revision, entry);

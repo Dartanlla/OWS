@@ -10,6 +10,7 @@ public sealed class InventoryOptions
 {
     public const int BucketCount = 64;
     public const int HiddenLootCapacity = 10000;
+    public const int MaxRewardsPerCommand = 32;
     public int FirstBucket { get; init; }
     public int LastBucket { get; init; } = BucketCount - 1;
     public int FlushMilliseconds { get; init; } = 20;
@@ -36,14 +37,16 @@ public readonly record struct Owner(Guid CustomerGuid, int CharacterId)
     }
 }
 
-public enum InventoryOperation { Unknown, Grant, Remove, Move, Split, Merge, Swap, StageLoot, ClaimLoot, SetAuthority, Close }
+public enum InventoryOperation { Unknown, Grant, Remove, Move, Split, Merge, Swap, StageLoot, ClaimLoot, ReturnLoot, SetAuthority, Close }
+public sealed record LootReward(Guid RewardId, string DefinitionId, int Quantity, int? Condition = null, int? UsesLeft = null);
 public record InventoryCommand(
     Guid CommandId, DateTimeOffset IssuedAt, InventoryOperation Operation,
     Guid? AuthorityGeneration = null, string? ContainerId = null, int? SlotNumber = null,
     Guid? ItemInstanceId = null, long? ExpectedItemRevision = null, Guid? TargetItemInstanceId = null,
     long? ExpectedTargetRevision = null, string? DefinitionId = null, int? Quantity = null,
     int? Condition = null, int? UsesLeft = null, Guid? RewardId = null,
-    string? NewAuthority = null, Guid? NewAuthorityGeneration = null);
+    string? NewAuthority = null, Guid? NewAuthorityGeneration = null,
+    LootReward[]? Rewards = null, Guid[]? RewardIds = null);
 
 public sealed record ItemDefinition(string DefinitionId, string Name, int MaxStack, JsonElement? Metadata);
 public sealed record ContainerTemplate(string ContainerId, bool Slotted, int? Capacity, int? GridWidth = null);
@@ -55,16 +58,21 @@ public sealed record InventoryItem(Guid ItemInstanceId, string ContainerId, bool
 public sealed record InventoryState(long Revision, string? Authority, Guid? AuthorityGeneration, bool Closed);
 public sealed record InventorySnapshot(InventoryState State, InventoryContainer[] Containers,
     InventoryItem[] Items, InventoryEvent[] Receipts);
-public sealed record LootReceipt(Guid RewardId, Guid ItemInstanceId, bool Claimed);
+public enum LootState { Staged, Claimed, Returned }
+// A returned reward without an item was returned before it was staged. It then only blocks a late stageLoot.
+public sealed record LootReceipt(Guid RewardId, Guid? ItemInstanceId, LootState State, int? ReturnedQuantity = null)
+{
+    public bool Claimed => State == LootState.Claimed;
+}
 public sealed record InventoryEvent(string Owner, Guid CommandId, string Fingerprint, long IssuedAt,
     long PreviousRevision, long Revision, InventoryState State, Guid EventId, int SchemaVersion,
     InventoryItem[]? Upserts = null, Guid[]? Deletes = null, InventoryContainer[]? Containers = null,
-    LootReceipt? Loot = null, long? Sequence = null)
+    LootReceipt[]? Rewards = null, long? Sequence = null)
 {
     public object Result() => new
     {
         commandId = CommandId, revision = Revision,
-        items = Upserts ?? [], removedItemIds = Deletes ?? [], containers = Containers ?? [], loot = Loot
+        items = Upserts ?? [], removedItemIds = Deletes ?? [], containers = Containers ?? [], rewards = Rewards ?? []
     };
 }
 
