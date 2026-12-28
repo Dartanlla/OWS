@@ -8,8 +8,11 @@ namespace OWSLootService;
 // An item is in one place at a time: in its container (container_items.quantity), or in the hidden inventory of the
 // character whose session shows it. Whether it left the hidden inventory is never taken from the caller. It is read
 // from ows_inventory.loot, which the Inventory Service commits together with the item itself.
-public sealed class LootDatabase(NpgsqlDataSource source, LootOptions options)
+public sealed class LootDatabase(NpgsqlDataSource source, LootOptions options, ILogger<LootDatabase> logger)
 {
+    private static readonly TimeSpan StuckAfter = TimeSpan.FromMinutes(10);
+
+    private sealed record StuckSession(Guid SessionId, Guid OpenId, int CharacterId, Guid RunId, string ContainerKey);
     private sealed record Container(long ContainerId, Guid RunId, bool Rolled, bool Gone);
     private sealed record Session(Guid SessionId, int CharacterId, long ContainerId, string State);
     private sealed class PartyRow
@@ -468,6 +471,8 @@ public sealed class LootDatabase(NpgsqlDataSource source, LootOptions options)
             UPDATE ows_loot.runs SET ended_at = now() WHERE customer_guid = @customer AND server = @Server AND ended_at IS NULL
                 AND run_id <> @runId AND NOT EXISTS (SELECT FROM ows_loot.runs WHERE customer_guid = @customer AND run_id = @runId)
             """, new { customer, runId, report.Server }, transaction);
+        var reported = await connection.ExecuteScalarAsync<DateTime?>(
+            "SELECT reported_at FROM ows_loot.runs WHERE customer_guid = @customer AND run_id = @runId", new { customer, runId }, transaction);
         var current = await connection.ExecuteScalarAsync<bool>("""
             INSERT INTO ows_loot.runs AS r (customer_guid, run_id, server, inside) VALUES (@customer, @runId, @Server, @inside)
             ON CONFLICT (customer_guid, run_id) DO UPDATE SET inside = excluded.inside, reported_at = now()
@@ -475,6 +480,7 @@ public sealed class LootDatabase(NpgsqlDataSource source, LootOptions options)
             """, new { customer, runId, report.Server, inside = (report.Inside ?? []).Distinct().ToArray() }, transaction);
         if (!current)
             throw new LootException("conflict", "run_ended");
+        await WarnAboutStuck(connection, transaction, customer, report.Server, reported);
 
         var left = (await connection.QueryAsync<Session>(SessionSql + """
             state = 'open' AND container_id IN (SELECT container_id FROM ows_loot.containers JOIN ows_loot.runs r USING (customer_guid, run_id)
@@ -493,8 +499,43 @@ public sealed class LootDatabase(NpgsqlDataSource source, LootOptions options)
                 AND ended_at IS NOT NULL AND recovered_at IS NULL FOR UPDATE
             """, new { customer, report.Server }, transaction)).ToArray())
             await Recover(connection, transaction, customer, ended);
+        await DeleteOldRun(connection, transaction, customer);
         return [];
     }, ct);
+
+    // Names each session once: those that became too old since the run's last report, or all of them at its first.
+    private async Task WarnAboutStuck(NpgsqlConnection connection, NpgsqlTransaction transaction, Guid customer, string server,
+        DateTime? reported)
+    {
+        foreach (var stuck in await connection.QueryAsync<StuckSession>("""
+            SELECT s.session_id AS SessionId, s.open_id AS OpenId, s.character_id AS CharacterId, c.run_id AS RunId,
+                c.container_key AS ContainerKey
+            FROM ows_loot.sessions s
+            JOIN ows_loot.containers c ON c.container_id = s.container_id
+            JOIN ows_loot.runs r ON r.customer_guid = c.customer_guid AND r.run_id = c.run_id
+            WHERE s.customer_guid = @customer AND s.state = 'open' AND r.server = @server AND s.opened_at <= now() - @StuckAfter
+                AND (@reported::timestamptz IS NULL OR s.opened_at > @reported::timestamptz - @StuckAfter)
+            """, new { customer, server, reported, StuckAfter }, transaction))
+            logger.LogWarning("Loot session {SessionId} (opening {OpenId}) of character {CharacterId} on {Server} has been open for more "
+                + "than {Minutes} minutes. Container: {RunId}/{ContainerKey}.", stuck.SessionId, stuck.OpenId, stuck.CharacterId, server,
+                StuckAfter.TotalMinutes, stuck.RunId, stuck.ContainerKey);
+    }
+
+    // One old run at each report, with all its containers and sessions. A run stays while loot from it waits for someone.
+    private async Task DeleteOldRun(NpgsqlConnection connection, NpgsqlTransaction transaction, Guid customer)
+    {
+        var deleted = await connection.ExecuteScalarAsync<Guid?>("""
+            DELETE FROM ows_loot.runs WHERE customer_guid = @customer AND run_id = (
+                SELECT r.run_id FROM ows_loot.runs r
+                WHERE r.customer_guid = @customer AND r.ended_at < now() - make_interval(days => @KeepRunsDays) AND r.recovered_at IS NOT NULL
+                    AND NOT EXISTS (SELECT FROM ows_loot.containers c JOIN ows_loot.sessions s ON s.container_id = c.container_id
+                        WHERE c.customer_guid = r.customer_guid AND c.run_id = r.run_id AND s.state <> 'closed')
+                ORDER BY r.ended_at LIMIT 1 FOR UPDATE SKIP LOCKED)
+            RETURNING run_id
+            """, new { customer, options.KeepRunsDays }, transaction);
+        if (deleted is not null)
+            logger.LogInformation("Deleted loot run {RunId}, which ended more than {Days} days ago.", deleted, options.KeepRunsDays);
+    }
 
     // What a party was shown in an ended run's containers waits for one of them: the member it is reserved for, else
     // another member of that party, else the last player it was shown to. Only players who were inside count.

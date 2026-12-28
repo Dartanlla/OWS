@@ -97,6 +97,7 @@ CREATE TABLE IF NOT EXISTS ows_loot.session_items (
     settled boolean NOT NULL DEFAULT false,
     PRIMARY KEY (session_id, item_id)
 );
+CREATE INDEX IF NOT EXISTS loot_item_sessions ON ows_loot.session_items (item_id);
 
 -- Which parties' contracts were applied to a container, and by which session.
 CREATE TABLE IF NOT EXISTS ows_loot.container_parties (

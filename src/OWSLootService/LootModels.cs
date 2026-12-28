@@ -7,6 +7,8 @@ public sealed class LootOptions
 {
     // How long a reservation keeps the rest of the party out.
     public int PartyWaitSeconds { get; init; } = 300;
+    // How long a run that ended is kept, so that a missing item can still be traced.
+    public int KeepRunsDays { get; init; } = 30;
     public LootCredential[] Credentials { get; init; } = [];
 }
 

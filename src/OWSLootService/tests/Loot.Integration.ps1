@@ -329,6 +329,33 @@ try {
         Assert ((Held $character @($list[0].rewardId)).Count -eq 0) 'An item given up after its container was lost came back.'
     }
 
+    # ---- Warnings and clean-up
+    $warnings = { param($id) @(Get-ChildItem -LiteralPath $logDir | Select-String -SimpleMatch "Loot session $id").Count }
+    $stuck = Must (Open $mara 'stuck') 'Open one that gets stuck'
+    Stage $mara $stuck.items
+    $null = Must (Report @($mara)) 'Report'
+    Start-Sleep -Milliseconds 300
+    Assert ((& $warnings $stuck.sessionId) -eq 0) 'A new session was reported as stuck.'
+    Sql "UPDATE ows_loot.sessions SET opened_at = now() - interval '10 minutes' WHERE session_id = '$($stuck.sessionId)'"
+    1..3 | ForEach-Object { $null = Must (Report @($mara)) 'Report' }
+    Wait-For { (& $warnings $stuck.sessionId) -gt 0 } 'A stuck session was not reported.'
+    Start-Sleep -Milliseconds 300
+    Assert ((& $warnings $stuck.sessionId) -eq 1) 'A stuck session was reported more than once.'
+    $null = Close $mara $stuck
+
+    $exists = { param($id) (Sql "SELECT count(*) FROM ows_loot.runs WHERE run_id = '$id'") -eq '1' }
+    $null = Must (Report @()) 'Report'
+    Assert (& $exists $oldRun) 'A run was deleted too early.'
+    Sql "UPDATE ows_loot.runs SET started_at = started_at - interval '31 days', ended_at = ended_at - interval '31 days', recovered_at = recovered_at - interval '31 days' WHERE run_id = '$oldRun'"
+    $waiting = Sql "UPDATE ows_loot.sessions SET state = 'held' WHERE session_id = (SELECT s.session_id FROM ows_loot.sessions s JOIN ows_loot.containers c USING (container_id) WHERE c.run_id = '$oldRun' AND s.state = 'closed' LIMIT 1) RETURNING session_id"
+    Assert ($waiting -and (Sql "SELECT count(*) FROM ows_loot.sessions s JOIN ows_loot.containers c USING (container_id) WHERE c.run_id = '$oldRun' AND s.state = 'open'") -eq '0') 'The old run has no session to wait for.'
+    $null = Must (Report @()) 'Report'
+    Assert (& $exists $oldRun) 'A run was deleted while loot from it waits for someone.'
+    Sql "UPDATE ows_loot.sessions SET state = 'closed' WHERE session_id = '$waiting'"
+    $null = Must (Report @()) 'Report'
+    Assert (-not (& $exists $oldRun) -and (& $exists $run)) 'An old run was not deleted, or the current one was.'
+    Assert ((Sql "SELECT count(*) FROM ows_loot.sessions WHERE session_id = '$waiting'") -eq '0' -and (Sql "SELECT count(*) FROM ows_loot.container_items i LEFT JOIN ows_loot.containers c USING (container_id) WHERE c.container_id IS NULL") -eq '0') 'Something of a deleted run is left.'
+
     }
 
     if ($Part -ne 'Rules') {

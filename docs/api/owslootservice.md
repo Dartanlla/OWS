@@ -33,6 +33,7 @@ Apply [z-inventory.sql](../../src/.docker/postgres/z-inventory.sql) and then [z-
 | Loot__Credentials__0__Sha256 | The hex SHA-256 digest of the caller's bearer token, which must have at least 32 characters |
 | Loot__Credentials__0__Manage | true only for the account that publishes tables |
 | Loot__PartyWaitSeconds | How long a reservation keeps the rest of the party out. 300 by default |
+| Loot__KeepRunsDays | How long a run that ended is kept, so that a missing item can be traced. 30 by default |
 
 GET /health/ready answers 200 when both schemas are installed.
 
@@ -117,6 +118,11 @@ At the next login, POST /v1/characters/{id}/held lists what waits. staged false 
 A run is one playthrough of the containers behind one server. Report it when the server starts and about every 30 seconds, with the characters inside. A container can be opened only in a run that was reported and hasn't ended.
 
 The first report of a new run ends the server's previous one. The answer lists the sessions that run left open. For each, return the claimed items and hold the session. Then report again. If no session is open any more, every item that is left in the ended run's containers and was shown to a player or reserved for one becomes held loot. It goes to the first of these who was inside at the last report: the member it is reserved for, another member of that party, the last player it was shown to.
+
+Reports also do the housekeeping:
+
+- A session that has been open for more than 10 minutes is logged once as a warning, with its container and character. It keeps its container shut. Look for a game server that can't reach the services, or a sync worker that isn't running.
+- A run that ended more than Loot__KeepRunsDays ago is deleted with its containers and sessions, one per report. It stays while loot from it still waits for someone. The inventory keeps its own record of every reward.
 
 ## Errors
 

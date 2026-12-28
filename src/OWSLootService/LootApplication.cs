@@ -15,6 +15,8 @@ public static class LootApplication
         var options = builder.Configuration.GetSection("Loot").Get<LootOptions>() ?? new();
         if (options.PartyWaitSeconds is < 0 or > 86400)
             throw new InvalidOperationException("Loot:PartyWaitSeconds must be between 0 and 86400.");
+        if (options.KeepRunsDays is < 1 or > 3650)
+            throw new InvalidOperationException("Loot:KeepRunsDays must be between 1 and 3650.");
         var credentials = options.Credentials.Select(entry =>
         {
             if (!SafeId(entry.Name) || entry.CustomerGuid == Guid.Empty || entry.Sha256 is not { Length: 64 })
