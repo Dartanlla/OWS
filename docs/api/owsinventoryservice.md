@@ -11,7 +11,7 @@ OWSInventoryService is an opt-in private API for OWS characters on PostgreSQL. R
 
 For AWS Lambda, see the [Lambda ZIP and deployment guide](../../src/OWSInventoryServiceLambda/Readme.md). The inventory sync worker runs separately.
 
-For an existing PostgreSQL installation, apply [z-inventory.sql](../../src/.docker/postgres/z-inventory.sql) with psql before starting the API or worker. The script connects to the OWS database named openworldserver. The OWS PostgreSQL Docker image applies it during a fresh initialization. Use PostgreSQL and Redis 7 or a compatible Redis deployment that supports the same Stream and Lua commands.
+For an existing PostgreSQL installation, apply [z-inventory.sql](../../src/.docker/postgres/z-inventory.sql) with psql before starting the API or worker. The script connects to the OWS database named openworldserver. The OWS PostgreSQL Docker image applies it during a fresh initialization. To upgrade an existing installation, apply the same script again before updating the worker and the API. It keeps existing data and is safe to repeat. An API that is newer than the schema reports not ready at /health/ready. Use PostgreSQL and Redis 7 or a compatible Redis deployment that supports the same Stream and Lua commands.
 
 For local Compose, select PostgreSQL and set INVENTORY_REDIS_PASSWORD to a high-entropy value without commas. Set the service credential environment variables in src/.env.inventory. From src, run:
 
@@ -39,7 +39,7 @@ Character routes use /v1/characters/{characterId}/inventory. The CharacterId is 
 | GET /commands/{commandId} | Resolve a pending or uncertain submission. |
 | GET /changes?afterRevision=0&limit=50 | Fetch committed changes. Resume at the last returned change revision. A 410 refresh_inventory means the consumer must reload. |
 | GET /loot?limit=50&afterRewardId=… | Read committed and unclaimed personal loot for this character. |
-| GET /loot/{rewardId} | Check a personal reward's durable item identity and claimed status. |
+| GET /loot/{rewardId} | Check a personal reward's durable record: itemInstanceId, state (staged, claimed or returned), returnedQuantity, and claimed. |
 
 Definitions and templates are immutable in this version. Register templates before assigning authority to a character for the first time. Each inventory copies the configured templates once and receives an internal loot container. Container and definition IDs are case-sensitive. A slotless page has no gameplay sort order and uses a cursor for stable traversal. Filters and display sorting belong in the game. Apply filters to all pages for the selected container when the UI must show matches across the entire container.
 
@@ -55,19 +55,25 @@ Every command requires a commandId UUID, issuedAt in UTC, and operation. Retain 
 | split | Same as move, with a quantity smaller than the source stack. |
 | merge | itemInstanceId, expectedItemRevision, targetItemInstanceId, expectedTargetRevision, quantity. |
 | swap | Both item IDs and expected revisions. Both items occupy numbered slots. |
-| stageLoot | rewardId, definitionId, quantity, and optional condition and usesLeft. Uses the hidden container. |
+| stageLoot | rewardId, definitionId, quantity, and optional condition and usesLeft. Or rewards, a list of 1 to 32 such objects that is staged whole or not at all. Uses the hidden container. |
 | claimLoot | rewardId, itemInstanceId, destination containerId and slotNumber for slotted containers. |
+| returnLoot | rewardIds, a list of 1 to 32. Takes unclaimed rewards out of the hidden container for good. |
 | setAuthority | newAuthority, newAuthorityGeneration, and the previous authorityGeneration for a handoff. Management only. |
 | close | Current authorityGeneration if assigned. Management only. |
 
 A grant fits in one stack. Slotless grants consolidate into a compatible stack with room or create a new stack. Numbered slots start at zero and hold one stack. Move targets an empty slot or any slotless container with room. Use merge or swap when moving into an occupied slot. A full destination leaves the source unchanged.
 
+A claim into a slotless container fills compatible stacks before it uses a new space. If only part of the stack fits, that part is taken, and the rest stays in the hidden container under the same reward ID. The response then lists the remaining item and no change to the reward. A claim that can take nothing returns 409 container_full.
+
+A return removes each listed reward from the hidden container and records how much came back in returnedQuantity. Rewards that were already claimed or returned are left as they are and don't appear in the response's rewards. A reward that was never staged is recorded as returned without an item, so a stageLoot that arrives late is refused. When a claim and a return arrive together, one runs first and the other sees its result.
+
 ## Nilux personal loot flow
 
 1. Bind the inventory authority to the Region using the verified OWS ticket identity. Provision slotless bag and storage templates for the Nilux customer.
 2. The authoritative game server creates a stable personal reward ID and sends stageLoot. Make that reward visible only after the service confirms the write to PostgreSQL. If the server restarts, GET /loot recovers the staged rewards for the new authority.
-3. When the player takes a reward, send claimLoot with its committed item instance ID. The same transaction moves that item into the destination and marks the reward claimed. If capacity is exhausted, the committed reward stays in the hidden container. Keep the reservation associated with the original command until an uncertain submission is resolved.
-4. Display visible item pages and apply change deltas keyed by itemInstanceId. On reconnect, resume from a retained change revision or reload the pages. Claiming a reward after reconnect can use the same reward record through the new authority.
+3. When the player takes a reward, send claimLoot with its committed item instance ID. The same transaction moves that item into the destination and marks the reward claimed. If only part of it fits, the rest stays staged. If capacity is exhausted, the committed reward stays in the hidden container. Keep the reservation associated with the original command until an uncertain submission is resolved.
+4. To put rewards the player leaves behind back where they came from, send returnLoot and wait for the commit. Then read GET /loot/{rewardId} for each reward: returnedQuantity is what goes back, and a returned reward without an item goes back whole.
+5. Display visible item pages and apply change deltas keyed by itemInstanceId. On reconnect, resume from a retained change revision or reload the pages. Claiming a reward after reconnect can use the same reward record through the new authority.
 
 The game assigns a personal reward to one character before staging it. If the game offers the same world drop to several characters, the world-drop authority must select and durably reserve the winner first. Inventory tracks the permanent reward ID for the selected character so it cannot be restaged after a claim, even after the command receipt expires.
 

@@ -22,18 +22,31 @@ internal sealed class InventoryService(InventoryDatabase database, InventoryRedi
         var itemId = Guid.NewGuid();
         var eventId = Guid.NewGuid();
         var provision = principal.Manage && command.Operation is InventoryOperation.SetAuthority or InventoryOperation.Close;
-        var definition = command.DefinitionId is { } id && command.Operation is InventoryOperation.Grant or InventoryOperation.StageLoot
-            ? await GetDefinition(owner.CustomerGuid, id, cancellationToken) : null;
+        var definition = command.Operation == InventoryOperation.Grant
+            ? await GetDefinition(owner.CustomerGuid, command.DefinitionId!, cancellationToken) : null;
+        // One reward can be named by the command's own fields, or up to 32 as a list.
+        var stages = command.Operation == InventoryOperation.StageLoot ? command.Rewards
+            ?? [new(command.RewardId!.Value, command.DefinitionId!, command.Quantity!.Value, command.Condition, command.UsesLeft)] : [];
+        var staged = new List<object>(stages.Length);
+        foreach (var reward in stages)
+            staged.Add(new
+            {
+                reward.RewardId, reward.DefinitionId, reward.Quantity, reward.Condition, reward.UsesLeft, itemId = Guid.NewGuid(),
+                (await GetDefinition(owner.CustomerGuid, reward.DefinitionId, cancellationToken))?.MaxStack
+            });
+        var rewardIds = command.RewardIds ?? stages.Select(reward => reward.RewardId).ToArray();
 
         for (var attempt = 0; attempt < 6; attempt++)
         {
-            var rewardBasis = command.Operation == InventoryOperation.StageLoot ? await redis.StateBasis(owner) : null;
-            var rewardExists = rewardBasis is not null &&
-                await database.RewardExists(owner, command.RewardId!.Value, cancellationToken);
+            // PostgreSQL holds the lasting record of every reward ID. Redis rejects the command if the inventory
+            // changed after rewardBasis was read, so these rows are still current when the script runs.
+            var rewardBasis = rewardIds.Length > 0 ? await redis.StateBasis(owner) : null;
+            var known = rewardBasis is null ? [] : (await database.Rewards(owner, rewardIds, cancellationToken))
+                .ToDictionary(reward => reward.RewardId.ToString("D"));
             var result = await redis.Apply(owner, new
             {
                 owner = owner.Reference, actor = principal.Name, manage = principal.Manage, command, fingerprint,
-                issuedAt, itemId, eventId, rewardBasis, rewardExists, maxStack = definition?.MaxStack,
+                issuedAt, itemId, eventId, rewardBasis, known, staged, maxStack = definition?.MaxStack,
                 retryMilliseconds = options.RetrySeconds * 1000, maxPending = options.MaxPendingPerBucket
             });
             switch (result.Status)

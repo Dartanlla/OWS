@@ -267,7 +267,9 @@ public static class InventoryApplication
             || c.Quantity is < 1 or > 1000000 || c.Condition is < 0 or > 100 || c.UsesLeft is < 0
             || c.AuthorityGeneration == Guid.Empty || c.NewAuthorityGeneration == Guid.Empty || c.RewardId == Guid.Empty
             || c.ItemInstanceId == Guid.Empty || c.TargetItemInstanceId == Guid.Empty
-            || c.ContainerId is not null && !SafeId(c.ContainerId) || c.DefinitionId is not null && !SafeId(c.DefinitionId))
+            || c.ContainerId is not null && !SafeId(c.ContainerId) || c.DefinitionId is not null && !SafeId(c.DefinitionId)
+            || c.Rewards is not null && (c.Operation != InventoryOperation.StageLoot || !ValidRewards(c.Rewards))
+            || c.RewardIds is not null && (c.Operation != InventoryOperation.ReturnLoot || !ValidRewardIds(c.RewardIds)))
             return "invalid_command";
 
         if (c.Operation is not (InventoryOperation.SetAuthority or InventoryOperation.Close) && c.AuthorityGeneration is null)
@@ -280,8 +282,11 @@ public static class InventoryApplication
                 : SafeId(c.NewAuthority) && c.NewAuthorityGeneration.HasValue && c.NewAuthorityGeneration != c.AuthorityGeneration,
             InventoryOperation.Close => true,
             InventoryOperation.Grant => c.ContainerId is not null && c.DefinitionId is not null && c.Quantity.HasValue && c.RewardId is null,
-            InventoryOperation.StageLoot => c.RewardId.HasValue && c.DefinitionId is not null && c.Quantity.HasValue && c.SlotNumber is null,
+            InventoryOperation.StageLoot => c.SlotNumber is null && (c.Rewards is null
+                ? c.RewardId.HasValue && c.DefinitionId is not null && c.Quantity.HasValue
+                : c.RewardId is null && c.DefinitionId is null && c.Quantity is null && c.Condition is null && c.UsesLeft is null),
             InventoryOperation.ClaimLoot => c.RewardId.HasValue && c.ItemInstanceId.HasValue && c.ContainerId is not null,
+            InventoryOperation.ReturnLoot => c.RewardIds is not null,
             InventoryOperation.Remove => HasSource(c) && c.Quantity.HasValue,
             InventoryOperation.Move => HasSource(c) && c.ContainerId is not null,
             InventoryOperation.Split => HasSource(c) && c.ContainerId is not null && c.Quantity.HasValue,
@@ -292,6 +297,12 @@ public static class InventoryApplication
         return valid ? null : "missing_command_fields";
     }
 
+    private static bool ValidRewards(LootReward[] rewards) =>
+        rewards.All(reward => reward is not null && SafeId(reward.DefinitionId) && reward.Quantity is >= 1 and <= 1000000
+            && reward.Condition is null or (>= 0 and <= 100) && reward.UsesLeft is null or >= 0)
+        && ValidRewardIds(rewards.Select(reward => reward.RewardId).ToArray());
+    private static bool ValidRewardIds(Guid[] ids) => ids.Length is >= 1 and <= InventoryOptions.MaxRewardsPerCommand
+        && !ids.Contains(Guid.Empty) && ids.Distinct().Count() == ids.Length;
     private static bool HasSource(InventoryCommand c) => c.ItemInstanceId.HasValue && c.ExpectedItemRevision is > 0 and < 10000000000000;
     private static bool HasTarget(InventoryCommand c) => c.TargetItemInstanceId.HasValue && c.ExpectedTargetRevision is > 0 and < 10000000000000;
 }

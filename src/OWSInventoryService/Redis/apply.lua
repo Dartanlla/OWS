@@ -107,31 +107,61 @@ local function compatible(a, b)
 end
 local function atRevision(value, expected) return value and value.revision == expected end
 
-local loot = nil
+-- Rewards this command stages, claims or returns, as PostgreSQL records them. "staged" and "returned" rewards also
+-- stay in Redis (reward:, rewardItem:) because PostgreSQL doesn't know them until this event commits.
+local rewards = {}
 if c.operation == 'setAuthority' then
     if state.authorityGeneration ~= c.authorityGeneration then return {'conflict', 'stale_authority'} end
     state.authority, state.authorityGeneration = c.newAuthority, c.newAuthorityGeneration
 elseif c.operation == 'close' then
     if state.authorityGeneration ~= c.authorityGeneration then return {'conflict', 'stale_authority'} end
     state.closed = true
-elseif c.operation == 'grant' or c.operation == 'stageLoot' then
-    local isLoot = c.operation == 'stageLoot'
-    local box = container(isLoot and '_loot' or c.containerId)
-    if not fits(box, c.slotNumber) or box.hidden ~= isLoot then return {'invalid', 'invalid_destination'} end
+elseif c.operation == 'stageLoot' then
+    if p.rewardBasis ~= redis.call('HGET', data, 'state') then return {'retry'} end
+    for _, reward in ipairs(p.staged) do
+        if not reward.maxStack or reward.quantity > reward.maxStack then
+            return {'invalid', 'invalid_grant_quantity_or_definition'}
+        end
+        if p.known[reward.rewardId] or redis.call('HEXISTS', data, 'reward:' .. reward.rewardId) == 1 then
+            return {'conflict', 'reward_already_staged'}
+        end
+        change(nil, {
+            itemInstanceId = reward.itemId, containerId = '_loot', slotted = false,
+            definitionId = reward.definitionId, quantity = reward.quantity, maxStack = reward.maxStack,
+            condition = reward.condition, usesLeft = reward.usesLeft, rewardId = reward.rewardId
+        })
+        table.insert(rewards, {rewardId = reward.rewardId, itemInstanceId = reward.itemId, state = 'staged'})
+    end
+elseif c.operation == 'returnLoot' then
+    if p.rewardBasis ~= redis.call('HGET', data, 'state') then return {'retry'} end
+    for _, rewardId in ipairs(c.rewardIds) do
+        local known = p.known[rewardId]
+        local cached = redis.call('HGET', data, 'rewardItem:' .. rewardId)
+        if known or cached then
+            -- A reward that is no longer in _loot was claimed or returned before. It is left as it is.
+            local source = item(known and known.itemInstanceId or cached)
+            if source and source.containerId == '_loot' and source.rewardId == rewardId then
+                change(source, nil)
+                table.insert(rewards, {rewardId = rewardId, itemInstanceId = source.itemInstanceId,
+                    state = 'returned', returnedQuantity = source.quantity})
+            end
+        elseif redis.call('HEXISTS', data, 'reward:' .. rewardId) == 1 then
+            return {'conflict', 'reward_not_committed'}
+        else
+            table.insert(rewards, {rewardId = rewardId, state = 'returned'})
+        end
+    end
+elseif c.operation == 'grant' then
+    local box = container(c.containerId)
+    if not fits(box, c.slotNumber) or box.hidden then return {'invalid', 'invalid_destination'} end
     if not p.maxStack or c.quantity > p.maxStack then return {'invalid', 'invalid_grant_quantity_or_definition'} end
     local granted = {
         itemInstanceId = p.itemId, containerId = box.containerId, slotted = box.slotted, slotNumber = c.slotNumber,
         definitionId = c.definitionId, quantity = c.quantity, maxStack = p.maxStack,
-        condition = c.condition, usesLeft = c.usesLeft, rewardId = c.rewardId
+        condition = c.condition, usesLeft = c.usesLeft
     }
     local target
-    if isLoot then
-        if p.rewardBasis ~= redis.call('HGET', data, 'state') then return {'retry'} end
-        if p.rewardExists or redis.call('HEXISTS', data, 'reward:' .. c.rewardId) == 1 then
-            return {'conflict', 'reward_already_staged'}
-        end
-        loot = {rewardId = c.rewardId, itemInstanceId = p.itemId, claimed = false}
-    elseif box.slotted then
+    if box.slotted then
         target = atSlot(box, c.slotNumber)
         if target and (not compatible(target, granted) or target.quantity + c.quantity > target.maxStack) then
             return {'conflict', 'slot_occupied'}
@@ -160,10 +190,37 @@ elseif c.operation == 'claimLoot' then
     if stagedAt and tonumber(stagedAt) > confirmed then return {'conflict', 'reward_not_committed'} end
     if not fits(box, c.slotNumber) or box.hidden then return {'invalid', 'invalid_destination'} end
     if box.slotted and atSlot(box, c.slotNumber) then return {'conflict', 'slot_occupied'} end
+    -- Fill compatible stacks first, those with the most room first. The rest takes one new space, or stays in _loot
+    -- under the same reward ID when the container has none left.
     local moved = placement(source, box, c.slotNumber)
     moved.rewardId = nil
-    change(source, moved)
-    loot = {rewardId = c.rewardId, itemInstanceId = source.itemInstanceId, claimed = true}
+    -- A full stack stays whole while there is a space for it.
+    if not box.slotted and (source.quantity < source.maxStack or box.capacity and box.occupied >= box.capacity) then
+        local prefix = stackPrefix(moved)
+        for _, entry in ipairs(redis.call('ZREVRANGEBYLEX', index, '[' .. prefix .. '\255', '[' .. prefix, 'LIMIT', 0, 64)) do
+            local target = item(string.sub(entry, -36))
+            local merged = copy(target)
+            merged.quantity = math.min(target.maxStack, target.quantity + moved.quantity)
+            moved.quantity = moved.quantity - (merged.quantity - target.quantity)
+            change(target, merged)
+            if moved.quantity == 0 then break end
+        end
+    end
+    if moved.quantity == 0 then
+        change(source, nil)
+    elseif not box.capacity or box.occupied < box.capacity then
+        change(source, moved)
+    elseif moved.quantity < source.quantity then
+        local remaining = copy(source)
+        remaining.quantity = moved.quantity
+        change(source, remaining)
+    else
+        return {'conflict', 'container_full'}
+    end
+    local left = after[source.itemInstanceId]
+    if not left or left.containerId ~= '_loot' then
+        table.insert(rewards, {rewardId = c.rewardId, itemInstanceId = source.itemInstanceId, state = 'claimed'})
+    end
 else
     local source = item(c.itemInstanceId)
     if not atRevision(source, c.expectedItemRevision) or source.containerId == '_loot' then
@@ -247,9 +304,9 @@ state.revision = revision
 local event = cjson.encode({
     owner = p.owner, commandId = c.commandId, fingerprint = p.fingerprint,
     issuedAt = p.issuedAt, previousRevision = previousRevision, revision = revision,
-    state = state, eventId = p.eventId, schemaVersion = 1, sequence = sequence,
+    state = state, eventId = p.eventId, schemaVersion = 2, sequence = sequence,
     upserts = #upserts > 0 and upserts or nil, deletes = #deletes > 0 and deletes or nil,
-    containers = #summaries > 0 and summaries or nil, loot = loot
+    containers = #summaries > 0 and summaries or nil, rewards = #rewards > 0 and rewards or nil
 })
 redis.call('HSET', data, 'dirty', cjson.encode({sequence = sequence, eventId = p.eventId}))
 redis.call('XADD', stream, number(sequence) .. '-0', 'event', event)
@@ -277,11 +334,12 @@ end
 for id, value in pairs(affected) do
     redis.call('HSET', data, 'container:' .. id, cjson.encode(value))
 end
-if loot then
-    if loot.claimed then
-        redis.call('HDEL', data, 'reward:' .. loot.rewardId)
+for _, reward in ipairs(rewards) do
+    if reward.state == 'claimed' then
+        redis.call('HDEL', data, 'reward:' .. reward.rewardId, 'rewardItem:' .. reward.rewardId)
     else
-        redis.call('HSET', data, 'reward:' .. loot.rewardId, number(sequence))
+        redis.call('HSET', data, 'reward:' .. reward.rewardId, number(sequence),
+            'rewardItem:' .. reward.rewardId, reward.itemInstanceId or '')
     end
 end
 

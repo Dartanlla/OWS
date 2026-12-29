@@ -173,14 +173,18 @@ VALUES ('$tenant', $character, 'pilot@example.test', 'Pilot', 0, 0, 0, 0, 0, 0, 
         catch { $false }
     } 'Inventory API did not start.'
     foreach ($box in @(@{ containerId = 'bag'; slotted = $false }, @{ containerId = 'vault'; slotted = $false; capacity = 1 },
-        @{ containerId = 'grid'; slotted = $true; capacity = 2 })) {
+        @{ containerId = 'grid'; slotted = $true; capacity = 2 }, @{ containerId = 'pouch'; slotted = $false; capacity = 2 })) {
         Assert ((Request Put "/container-templates/$($box.containerId)" $adminToken $box).Status -eq 200) 'Template failed.'
     }
     foreach ($definition in @(@{ definitionId = 'ore'; name = 'Ore'; maxStack = 20 },
-        @{ definitionId = 'sword'; name = 'Sword'; maxStack = 1 })) {
+        @{ definitionId = 'sword'; name = 'Sword'; maxStack = 1 }, @{ definitionId = 'coin'; name = 'Coin'; maxStack = 50 })) {
         Assert ((Request Put "/definitions/$($definition.definitionId)" $adminToken $definition).Status -eq 200) 'Definition failed.'
     }
     Assert ((Request Get '/definitions/sword' $otherToken $null).Status -eq 404) 'A different tenant could read the catalog.'
+    # What a game server relies on when it sets a new character up at login.
+    Assert ((Request Put '/container-templates/grid' $adminToken @{ containerId = 'grid'; slotted = $true; capacity = 2 }).Status -eq 200) 'Registering the same template again failed.'
+    Assert ((Request Put '/container-templates/grid' $adminToken @{ containerId = 'grid'; slotted = $true; capacity = 3 }).Status -eq 409) 'A template could be changed.'
+    Assert ((Request Get "$ownerPath/authority" $adminToken $null).Status -eq 404) 'A character without an inventory was not reported.'
     $set = New-Command setAuthority @{ newAuthority = 'pilot-region'; newAuthorityGeneration = $generation }
     $initial = Commit $set $adminToken
     Assert ($initial.revision -eq 1) 'Initial authority revision was incorrect.'
@@ -336,6 +340,86 @@ return 1
     Assert ((Request Get "$ownerPath/loot/$reward" $nextToken $null $nextGeneration).Json.claimed) 'Claim was not recorded durably.'
     $restage = New-Command stageLoot @{ authorityGeneration = $nextGeneration; rewardId = $reward; definitionId = 'sword'; quantity = 1 }
     Assert ((Submit $restage $nextToken).Status -eq 409) 'The same personal reward could be granted twice.'
+
+    # Several rewards in one command, claims that stack and take what fits, and returns.
+    function Loot-Command([string]$operation, [hashtable]$fields) { New-Command $operation (@{ authorityGeneration = $nextGeneration } + $fields) }
+    function Loot-Commit($command) { Commit $command $nextToken $nextGeneration }
+    function Loot-State([string]$id) { (Request Get "$ownerPath/loot/$id" $nextToken $null $nextGeneration).Json }
+    function Claim-Pouch([string]$id, $item) { Loot-Command claimLoot @{ rewardId = $id; itemInstanceId = $item; containerId = 'pouch' } }
+    $r = @(1..6 | ForEach-Object { [guid]::NewGuid().ToString() })
+    $batch = Loot-Commit (Loot-Command stageLoot @{ rewards = @(
+        @{ rewardId = $r[0]; definitionId = 'coin'; quantity = 30 }, @{ rewardId = $r[1]; definitionId = 'coin'; quantity = 40 },
+        @{ rewardId = $r[2]; definitionId = 'sword'; quantity = 1; condition = 60 }) })
+    $byReward = @{}
+    foreach ($entry in $batch.rewards) { $byReward[[string]$entry.rewardId] = $entry.itemInstanceId }
+    Assert ($batch.items.Count -eq 3 -and $batch.rewards.Count -eq 3 -and @($batch.rewards | Where-Object state -ne 'staged').Count -eq 0) 'A reward list was not staged whole.'
+    Assert ((Request Get "$ownerPath/loot" $nextToken $null $nextGeneration).Json.items.Count -eq 3) 'Committed loot did not list every staged reward.'
+    $mixed = Loot-Command stageLoot @{ rewards = @(@{ rewardId = $r[3]; definitionId = 'coin'; quantity = 5 }, @{ rewardId = $r[0]; definitionId = 'coin'; quantity = 5 }) }
+    Assert ((Submit $mixed $nextToken).Status -eq 409 -and (Request Get "$ownerPath/loot/$($r[3])" $nextToken $null $nextGeneration).Status -eq 404) 'A list with a known reward was staged in part.'
+    foreach ($bad in @(@{ rewards = @() }, @{ rewards = @(@{ rewardId = $r[3]; definitionId = 'coin'; quantity = 5 }) * 2 },
+        @{ rewards = @(1..33 | ForEach-Object { @{ rewardId = [guid]::NewGuid().ToString(); definitionId = 'coin'; quantity = 1 } }) },
+        @{ rewards = @(@{ rewardId = $r[3]; definitionId = 'coin'; quantity = 5 }); rewardId = $r[4] })) {
+        Assert ((Submit (Loot-Command stageLoot $bad) $nextToken).Status -eq 400) 'An invalid reward list was accepted.'
+    }
+    foreach ($bad in @(@{}, @{ rewardIds = @() }, @{ rewardIds = @($r[0], $r[0]) })) {
+        Assert ((Submit (Loot-Command returnLoot $bad) $nextToken).Status -eq 400) 'An invalid return was accepted.'
+    }
+
+    $whole = Loot-Commit (Claim-Pouch $r[0] $byReward[$r[0]])
+    Assert ($whole.items.Count -eq 1 -and $whole.items[0].itemInstanceId -eq $byReward[$r[0]] -and $whole.rewards[0].state -eq 'claimed') 'A claim into an empty bag did not move the item.'
+    $spill = Loot-Commit (Claim-Pouch $r[1] $byReward[$r[1]])
+    Assert ((@($spill.items | ForEach-Object quantity | Sort-Object) -join ',') -eq '20,50' -and $spill.rewards[0].state -eq 'claimed') 'A claim did not fill the stack before using a new space.'
+    $partial = Loot-Commit (Loot-Command stageLoot @{ rewards = @(@{ rewardId = $r[3]; definitionId = 'coin'; quantity = 45 }) })
+    $partialItem = $partial.items[0].itemInstanceId
+    $partlyTaken = Loot-Commit (Claim-Pouch $r[3] $partialItem)
+    $leftover = $partlyTaken.items | Where-Object containerId -eq '_loot'
+    Assert ($leftover.quantity -eq 15 -and $leftover.rewardId -eq $r[3] -and $partlyTaken.rewards.Count -eq 0) 'A full bag did not leave the rest of the stack in hidden loot.'
+    Assert ((Loot-State $r[3]).state -eq 'staged') 'A partly claimed reward was closed.'
+    $noRoom = Submit (Claim-Pouch $r[3] $partialItem) $nextToken
+    Assert ($noRoom.Status -eq 409 -and $noRoom.Json.code -eq 'container_full') 'A claim with no room at all did not report a full bag.'
+
+    $return = Loot-Command returnLoot @{ rewardIds = @($r[0], $r[2], $r[3], $r[4]) }
+    $returned = Loot-Commit $return
+    Assert ((Loot-Commit $return).revision -eq $returned.revision) 'A retried return ran twice.'
+    Assert ($returned.rewards.Count -eq 3 -and $returned.removedItemIds.Count -eq 2) 'A return changed the wrong rewards.'
+    Assert ((Loot-State $r[0]).state -eq 'claimed') 'A return took back a claimed item.'
+    Assert ((Loot-State $r[2]).returnedQuantity -eq 1 -and (Loot-State $r[3]).returnedQuantity -eq 15) 'A return did not record how much came back.'
+    $never = Loot-State $r[4]
+    Assert ($never.state -eq 'returned' -and $null -eq $never.itemInstanceId -and $null -eq $never.returnedQuantity) 'A reward returned before staging was not blocked.'
+    Assert (@((Request Get "$ownerPath/loot" $nextToken $null $nextGeneration).Json.items).Count -eq 0) 'Returned loot stayed in the hidden container.'
+    Assert (@((Loot-Commit (Loot-Command returnLoot @{ rewardIds = @($r[2], $r[4]) })).rewards).Count -eq 0) 'A second return changed a returned reward.'
+    Assert ((Submit (Claim-Pouch $r[2] $byReward[$r[2]]) $nextToken).Status -eq 409) 'A returned reward could still be claimed.'
+    Docker-Call exec $redis redis-cli FLUSHDB SYNC | Out-Null
+    foreach ($id in $r[2], $r[4]) {
+        $late = Loot-Command stageLoot @{ rewardId = $id; definitionId = 'coin'; quantity = 5 }
+        Wait-For { (Submit $late $nextToken).Status -ne 503 } 'Inventory did not recover from a Redis reset.'
+        Assert ((Submit $late $nextToken).Status -eq 409) 'A returned reward could be staged after it.'
+    }
+
+    # A stage that is still queued can be returned. A claim and a return of one reward arriving together never copy or lose it.
+    $quick = Loot-Command stageLoot @{ rewardId = $r[5]; definitionId = 'coin'; quantity = 9 }
+    $null = Submit $quick $nextToken
+    $null = Loot-Commit (Loot-Command returnLoot @{ rewardIds = @($r[5]) })
+    Assert ((Loot-State $r[5]).returnedQuantity -eq 9) 'A return overtook the stage it followed.'
+    $raceIds = @(1..24 | ForEach-Object { [guid]::NewGuid().ToString() })
+    $raced = Loot-Commit (Loot-Command stageLoot @{ rewards = @($raceIds | ForEach-Object { @{ rewardId = $_; definitionId = 'coin'; quantity = 7; condition = 33 } }) })
+    $http = [Net.Http.HttpClient]::new()
+    $http.DefaultRequestHeaders.Authorization = [Net.Http.Headers.AuthenticationHeaderValue]::new('Bearer', $nextToken)
+    try {
+        $calls = foreach ($entry in $raced.rewards) {
+            foreach ($command in (Loot-Command claimLoot @{ rewardId = $entry.rewardId; itemInstanceId = $entry.itemInstanceId; containerId = 'bag' }),
+                (Loot-Command returnLoot @{ rewardIds = @($entry.rewardId) })) {
+                $http.PostAsync("$base$ownerPath/commands", [Net.Http.StringContent]::new(($command | ConvertTo-Json -Compress), [Text.Encoding]::UTF8, 'application/json'))
+            }
+        }
+        $codes = @($calls | ForEach-Object { $response = $_.GetAwaiter().GetResult(); [int]$response.StatusCode; $response.Dispose() })
+        Assert (@($codes | Where-Object { $_ -notin 200, 202, 409, 503 }).Count -eq 0) 'A racing claim or return failed unexpectedly.'
+    }
+    finally { $http.Dispose() }
+    $null = Loot-Commit (Loot-Command returnLoot @{ rewardIds = $raceIds })
+    $kept = Sql "SELECT coalesce(sum(quantity), 0) FROM ows_inventory.items WHERE customer_guid = '$tenant' AND character_id = $character AND condition = 33"
+    $back = Sql "SELECT coalesce(sum(returned_quantity), 0) FROM ows_inventory.loot WHERE customer_guid = '$tenant' AND character_id = $character AND reward_id IN ('$($raceIds -join "','")')"
+    Assert ([int]$kept + [int]$back -eq 168) "Racing claims and returns changed the total: $kept kept, $back returned."
 
     $http = [Net.Http.HttpClient]::new()
     $http.DefaultRequestHeaders.Authorization = [Net.Http.Headers.AuthenticationHeaderValue]::new('Bearer', $nextToken)

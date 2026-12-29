@@ -28,7 +28,11 @@ public sealed class InventoryDatabase(NpgsqlDataSource source)
     {
         await using var connection = await source.OpenConnectionAsync(cancellationToken);
         return await connection.ExecuteScalarAsync<bool>(Command(
-            "SELECT to_regclass('ows_inventory.buckets') IS NOT NULL", null, cancellationToken));
+            // The newest part of the schema: an instance whose migration hasn't run yet must not take traffic.
+            """
+            SELECT EXISTS (SELECT FROM information_schema.columns
+                WHERE table_schema = 'ows_inventory' AND table_name = 'loot' AND column_name = 'returned_quantity')
+            """, null, cancellationToken));
     }
 
     public async Task<InventorySnapshot?> Load(Owner owner, long receiptCutoff, bool provision, CancellationToken cancellationToken)
@@ -142,12 +146,14 @@ public sealed class InventoryDatabase(NpgsqlDataSource source)
         return (state is null ? null : InventoryJson.Read<InventoryState>(state), events);
     }
 
-    public async Task<bool> RewardExists(Owner owner, Guid rewardId, CancellationToken cancellationToken)
+    public async Task<LootReceipt[]> Rewards(Owner owner, Guid[] rewardIds, CancellationToken cancellationToken)
     {
         await using var connection = await source.OpenConnectionAsync(cancellationToken);
-        return await connection.ExecuteScalarAsync<bool>(Command($"""
-            SELECT EXISTS (SELECT FROM ows_inventory.loot WHERE {OwnerFilter} AND reward_id = @rewardId)
-            """, new { owner.CustomerGuid, owner.CharacterId, rewardId }, cancellationToken));
+        return Parse<LootReceipt>(await connection.QueryAsync<string>(Command($"""
+            SELECT json_build_object('rewardId', reward_id, 'itemInstanceId', item_instance_id, 'state', state,
+                'returnedQuantity', returned_quantity)::text
+            FROM ows_inventory.loot WHERE {OwnerFilter} AND reward_id = ANY(@rewardIds)
+            """, new { owner.CustomerGuid, owner.CharacterId, rewardIds }, cancellationToken)));
     }
 
     public async Task<InventoryItem[]> StagedLoot(Owner owner, Guid? afterRewardId, int limit, CancellationToken cancellationToken)
@@ -160,15 +166,8 @@ public sealed class InventoryDatabase(NpgsqlDataSource source)
             """, new { owner.CustomerGuid, owner.CharacterId, afterRewardId, limit }, cancellationToken)));
     }
 
-    public async Task<LootReceipt?> Loot(Owner owner, Guid rewardId, CancellationToken cancellationToken)
-    {
-        await using var connection = await source.OpenConnectionAsync(cancellationToken);
-        var value = await connection.QuerySingleOrDefaultAsync<string>(Command($"""
-            SELECT json_build_object('rewardId', reward_id, 'itemInstanceId', item_instance_id, 'claimed', claimed)::text
-            FROM ows_inventory.loot WHERE {OwnerFilter} AND reward_id = @rewardId
-            """, new { owner.CustomerGuid, owner.CharacterId, rewardId }, cancellationToken));
-        return value is null ? null : InventoryJson.Read<LootReceipt>(value);
-    }
+    public async Task<LootReceipt?> Loot(Owner owner, Guid rewardId, CancellationToken cancellationToken) =>
+        (await Rewards(owner, [rewardId], cancellationToken)).SingleOrDefault();
 
     public async Task<ItemDefinition?> Definition(Guid customerGuid, string definitionId, CancellationToken cancellationToken)
     {
